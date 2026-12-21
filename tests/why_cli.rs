@@ -1,5 +1,5 @@
-//! End-to-end: `cargo bonsai why` against a real, offline cargo project (macOS only for now).
-#![cfg(target_os = "macos")]
+//! End-to-end: `cargo bonsai why` against a real, offline cargo project (macOS and Linux).
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 #![expect(clippy::unwrap_used, reason = "test code")]
 
 use std::fs;
@@ -168,6 +168,29 @@ fn still_works_when_linker_messages_are_silenced_by_rustflags() {
         "dep::marker_fn",
         &[],
         &[("RUSTFLAGS", "-A linker-messages")],
+    );
+
+    assert_chain_through(&out, "dep::marker_fn  [dep]", "app::main  [app]");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_explicit_host_target_still_finds_the_bundled_lld() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    let rustc = Command::new("rustc").arg("-vV").output().unwrap();
+    let host = String::from_utf8(rustc.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("host: ").map(str::to_owned))
+        .unwrap();
+
+    let out = why_with(
+        &root.join("app/Cargo.toml"),
+        "dep::marker_fn",
+        &["--target", &host],
+        &[],
     );
 
     assert_chain_through(&out, "dep::marker_fn  [dep]", "app::main  [app]");

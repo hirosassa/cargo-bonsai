@@ -86,9 +86,10 @@ pub fn binary(output: &str, bin: Option<&str>) -> Result<Binary, Error> {
     }
 }
 
-/// The linker's stderr as rustc reports it, one diagnostic per line block.
+/// The linker's output as rustc reports it (`linker stderr: ...` / `linker stdout: ...`),
+/// one diagnostic per line block.
 ///
-/// Linker stdout (`linker stdout: ...`) is ignored: the reference chains are on stderr.
+/// Apple's `ld` prints the reference chains on stderr, lld on stdout.
 #[must_use]
 pub fn linker_messages(output: &str) -> String {
     let blocks: Vec<String> = lines(output)
@@ -96,7 +97,7 @@ pub fn linker_messages(output: &str) -> String {
         .filter_map(|l| l.message)
         .filter(|m| m.code.as_ref().is_some_and(|c| c.code == "linker_messages"))
         .map(|m| m.message)
-        .filter(|m| m.starts_with("linker stderr:"))
+        .filter(|m| m.starts_with("linker stderr:") || m.starts_with("linker stdout:"))
         .collect();
     blocks.join("\n")
 }
@@ -166,7 +167,7 @@ mod tests {
     }
 
     #[test]
-    fn collects_only_linker_stderr_each_on_its_own_line() {
+    fn collects_linker_stderr_and_stdout_blocks_each_on_its_own_line() {
         let output = concat!(
             r#"{"reason":"compiler-message","message":{"code":{"code":"unused_variables"},"message":"unused","level":"warning"}}"#,
             "\n",
@@ -180,7 +181,7 @@ mod tests {
 
         assert_eq!(
             linker_messages(output),
-            "linker stderr: a from x.o\nb from x.o\nlinker stderr: c from x.o"
+            "linker stderr: a from x.o\nb from x.o\nlinker stdout: /usr/lib/libSystem.tbd\nlinker stderr: c from x.o"
         );
     }
 

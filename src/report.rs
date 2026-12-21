@@ -84,12 +84,13 @@ fn render_chain_symbols(chain: &why_live::Chain) -> String {
         .enumerate()
         .map(|(i, symbol)| {
             let prefix = if i == 0 { "" } else { "  <- " };
-            let demangled = symbols::demangle(symbol);
-            let krate = demangled
-                .as_deref()
-                .and_then(symbols::crate_of)
+            // lld prints names already demangled; Apple's `ld` prints mangled ones.
+            let name = symbols::demangle(symbol).unwrap_or_else(|| symbol.clone());
+            let krate = name
+                .contains("::")
+                .then(|| symbols::crate_of(&name))
+                .flatten()
                 .map_or_else(String::new, |c| format!("  [{c}]"));
-            let name = demangled.unwrap_or_else(|| symbol.clone());
             format!("{prefix}{name}{krate}\n")
         })
         .collect();
@@ -203,6 +204,23 @@ mod tests {
         assert_eq!(
             render_why(&chains),
             "std::alloc::rust_oom  [std]\n  <- l_anon.d6ff487609d11c32c0000927ad67527f.423\n  <- _main\nroot: initial-undef\n"
+        );
+    }
+
+    #[test]
+    fn already_demangled_symbols_from_lld_get_their_crate() {
+        let chains = [chain(
+            &[
+                "std::alloc::rust_oom",
+                ".data.rel.ro..Lanon.1.2",
+                "rust_eh_personality",
+            ],
+            None,
+        )];
+
+        assert_eq!(
+            render_why(&chains),
+            "std::alloc::rust_oom  [std]\n  <- .data.rel.ro..Lanon.1.2\n  <- rust_eh_personality\n"
         );
     }
 
