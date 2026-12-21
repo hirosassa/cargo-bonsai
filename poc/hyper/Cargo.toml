@@ -1,0 +1,9 @@
+[package]
+name = "pkg-hyper"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["full"] }
+hyper-util = "0.1.22"
