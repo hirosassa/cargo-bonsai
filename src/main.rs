@@ -1,8 +1,10 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use cargo_bonsai::cargo_build::{self, BuildError, TimeOptions};
 use cargo_bonsai::cargo_tree::{self, RunError, TreeOptions};
-use cargo_bonsai::report::render_chain;
+use cargo_bonsai::report::{render_chain, render_timings};
+use cargo_bonsai::timings;
 use cargo_bonsai::tree::{self, ParseError};
 use clap::{Args, Parser, Subcommand};
 
@@ -31,6 +33,14 @@ enum Command {
         #[command(flatten)]
         tree: TreeOptions,
     },
+    /// Show per-crate compile times of a clean build
+    Time {
+        /// How many of the slowest crates to list
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        #[command(flatten)]
+        options: TimeOptions,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -41,6 +51,10 @@ enum CliError {
     Parse(#[from] ParseError),
     #[error(transparent)]
     Explain(#[from] tree::Error),
+    #[error(transparent)]
+    Build(#[from] BuildError),
+    #[error(transparent)]
+    Timings(#[from] timings::ParseError),
 }
 
 fn run(cmd: Command) -> Result<String, CliError> {
@@ -54,6 +68,10 @@ fn run(cmd: Command) -> Result<String, CliError> {
             let graph = tree::parse(&text)?;
             let chain = tree::explain(&graph, &krate, &feature)?;
             Ok(render_chain(&chain))
+        }
+        Command::Time { top, options } => {
+            let html = cargo_build::run(&options)?;
+            Ok(render_timings(&timings::parse(&html)?, top))
         }
     }
 }
