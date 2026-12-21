@@ -53,14 +53,14 @@ pub enum ParseError {
 }
 
 /// One `--prefix depth` line, split into its parts.
-struct Line<'a> {
-    raw: &'a str,
-    depth: usize,
+pub(crate) struct Line<'a> {
+    pub(crate) raw: &'a str,
+    pub(crate) depth: usize,
     /// Text without the trailing `(*)` / `(command-line)` notes.
-    text: &'a str,
-    requested: bool,
+    pub(crate) text: &'a str,
+    pub(crate) requested: bool,
     /// `(*)`: this node was already expanded elsewhere.
-    reference: bool,
+    pub(crate) reference: bool,
 }
 
 impl Line<'_> {
@@ -78,7 +78,7 @@ fn strip_note<'a>(text: &'a str, note: &str) -> (&'a str, bool) {
         .map_or((text, false), |rest| (rest, true))
 }
 
-fn split_lines(text: &str) -> Result<Vec<Line<'_>>, ParseError> {
+pub(crate) fn split_lines(text: &str) -> Result<Vec<Line<'_>>, ParseError> {
     let mut lines = Vec::new();
     let mut previous_depth = None::<usize>;
     for raw in text.lines().filter(|l| !l.trim().is_empty()) {

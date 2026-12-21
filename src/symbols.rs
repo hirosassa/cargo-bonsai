@@ -1,8 +1,8 @@
 //! Finds the exact (mangled) symbol names in a linked binary from a demangled query.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use object::{Object, ObjectSymbol};
+use object::{Object, ObjectSection, ObjectSymbol};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Symbol {
@@ -15,7 +15,14 @@ pub struct Symbol {
 pub enum Error {
     #[error("not a readable object file: {0}")]
     Object(#[from] object::Error),
+    #[error("the summed symbol sizes overflow u64")]
+    Overflow,
+    #[error("a symbol lies outside its section (corrupt or unsupported binary)")]
+    Layout,
 }
+
+/// Bucket for symbols that belong to no Rust crate (C code, compiler-generated data).
+pub const OTHER: &str = "[other]";
 
 /// Demangles a Rust symbol; `None` for anything else (C symbols, `l_anon.*`, ...).
 #[must_use]
@@ -77,6 +84,55 @@ pub fn find(binary: &[u8], query: &str) -> Result<Vec<Symbol>, Error> {
         })
         .collect();
     Ok(found.into_iter().collect())
+}
+
+/// Bytes of defined symbols per crate (crate names use `_`, not `-`).
+///
+/// Mach-O symbols carry no size, so a symbol without one extends to the next symbol in its
+/// section (or the section's end). This is a heuristic, like `cargo-bloat`: inlined code is
+/// charged to the crate it was inlined into.
+///
+/// # Errors
+/// Fails when `binary` is not a recognised object file or the totals overflow.
+pub fn sizes_by_crate(binary: &[u8]) -> Result<BTreeMap<String, u64>, Error> {
+    let file = object::File::parse(binary)?;
+    // (section, address) -> (declared size, name); aliases at one address count once.
+    let mut by_address = BTreeMap::new();
+    for symbol in file.symbols().filter(ObjectSymbol::is_definition) {
+        let Some(section) = symbol.section_index() else {
+            continue;
+        };
+        by_address
+            .entry((section.0, symbol.address()))
+            .or_insert((symbol.size(), symbol.name()?.to_owned()));
+    }
+
+    let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut entries = by_address.iter().peekable();
+    while let Some((&(section, address), (declared, name))) = entries.next() {
+        let size = if *declared > 0 {
+            *declared
+        } else {
+            let next_in_section = entries
+                .peek()
+                .filter(|((next_section, _), _)| *next_section == section)
+                .map(|((_, next_address), _)| *next_address);
+            let section_end = {
+                let section = file.section_by_index(object::SectionIndex(section))?;
+                section.address().checked_add(section.size())
+            };
+            next_in_section
+                .or(section_end)
+                .and_then(|end| end.checked_sub(address))
+                .ok_or(Error::Layout)?
+        };
+        let owner = demangle(name)
+            .and_then(|d| crate_of(&d))
+            .unwrap_or_else(|| OTHER.to_owned());
+        let total = sizes.entry(owner).or_default();
+        *total = total.checked_add(size).ok_or(Error::Overflow)?;
+    }
+    Ok(sizes)
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -160,6 +216,27 @@ mod tests {
             demangle(&first.name).as_deref(),
             Some(first.demangled.as_str())
         );
+    }
+
+    #[test]
+    fn sizes_the_running_test_binary_per_crate() {
+        let sizes = sizes_by_crate(&this_binary()).unwrap();
+
+        assert!(
+            sizes.get("cargo_bonsai").copied().unwrap_or(0) > 0,
+            "{sizes:?}"
+        );
+        assert!(sizes.get("std").copied().unwrap_or(0) > 0, "{sizes:?}");
+        assert!(sizes.contains_key(OTHER), "{sizes:?}");
+        // Gap-filling must not invent more bytes than the file holds.
+        let total: u64 = sizes.values().sum();
+        let file_len = u64::try_from(this_binary().len()).unwrap();
+        assert!(total <= file_len.saturating_mul(4), "{total}");
+    }
+
+    #[test]
+    fn sizing_garbage_is_rejected() {
+        assert!(sizes_by_crate(b"definitely not an object file").is_err());
     }
 
     #[test]

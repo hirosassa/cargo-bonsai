@@ -74,6 +74,29 @@ fn explains_what_keeps_a_dependency_function_in_the_binary() {
 }
 
 #[test]
+fn json_output_gives_the_chain_with_crates() {
+    let dir = tempfile::tempdir().unwrap();
+    project(dir.path());
+
+    let out = why_with(
+        &dir.path().join("app/Cargo.toml"),
+        "dep::marker_fn",
+        &["--json"],
+        &[],
+    );
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json.pointer("/chain/0/symbol").unwrap(), "dep::marker_fn");
+    assert_eq!(json.pointer("/chain/0/crate").unwrap(), "dep");
+    assert!(json.pointer("/other_paths").unwrap().is_u64());
+}
+
+#[test]
 fn a_function_nothing_calls_is_reported_as_absent() {
     let dir = tempfile::tempdir().unwrap();
     project(dir.path());

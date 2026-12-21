@@ -1,10 +1,13 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use cargo_bonsai::breakdown::{self, breakdown};
 use cargo_bonsai::cargo_build::{self, BuildError, TimeOptions};
 use cargo_bonsai::cargo_tree::{self, RunError, TreeOptions};
 use cargo_bonsai::cargo_why::{self, WhyError, WhyOptions};
-use cargo_bonsai::report::{render_chain, render_timings, render_why};
+use cargo_bonsai::dep_graph;
+use cargo_bonsai::json;
+use cargo_bonsai::report::{render_breakdown, render_chain, render_timings, render_why};
 use cargo_bonsai::symbols;
 use cargo_bonsai::timings;
 use cargo_bonsai::tree::{self, ParseError};
@@ -21,6 +24,9 @@ enum Cargo {
 #[derive(Args)]
 #[command(version, about)]
 struct Bonsai {
+    /// Print the result as JSON instead of text
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -41,6 +47,17 @@ enum Command {
         /// How many of the slowest crates to list
         #[arg(long, default_value_t = 20)]
         top: usize,
+        #[command(flatten)]
+        options: TimeOptions,
+    },
+    /// Show what each direct dependency costs in build time and binary size
+    Report {
+        /// How many of the costliest dependencies to list
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        /// Binary to size when the selected packages build several
+        #[arg(long)]
+        bin: Option<String>,
         #[command(flatten)]
         options: TimeOptions,
     },
@@ -72,10 +89,14 @@ enum CliError {
     #[error(transparent)]
     Linker(#[from] why_live::ParseError),
     #[error(transparent)]
+    Graph(#[from] breakdown::Error),
+    #[error("failed to render JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
     Pick(#[from] symbols::PickError),
 }
 
-fn run(cmd: Command) -> Result<String, CliError> {
+fn run(cmd: Command, as_json: bool) -> Result<String, CliError> {
     match cmd {
         Command::Features {
             krate,
@@ -85,25 +106,53 @@ fn run(cmd: Command) -> Result<String, CliError> {
             let text = cargo_tree::run(&krate, &options)?;
             let graph = tree::parse(&text)?;
             let chain = tree::explain(&graph, &krate, &feature)?;
+            if as_json {
+                return Ok(json::features(&chain)?);
+            }
             Ok(render_chain(&chain))
         }
         Command::Time { top, options } => {
             let html = cargo_build::run(&options)?;
-            Ok(render_timings(&timings::parse(&html)?, top))
+            let timings = timings::parse(&html)?;
+            if as_json {
+                return Ok(json::time(&timings, top)?);
+            }
+            Ok(render_timings(&timings, top))
+        }
+        Command::Report { top, bin, options } => {
+            // Cheap checks first: a workspace without `-p` should fail before a full build.
+            let graph = dep_graph::parse(&cargo_tree::run_forward(&options.build, false)?)?;
+            breakdown::single_root(&graph)?;
+            let built = cargo_build::run_for_report(&options, bin.as_deref())?;
+            let timings = timings::parse(&built.timings_html)?;
+            let sizes = built
+                .binary
+                .as_deref()
+                .map(symbols::sizes_by_crate)
+                .transpose()?;
+            let result = breakdown(&graph, &timings, sizes.as_ref())?;
+            if as_json {
+                return Ok(json::report(&result, top)?);
+            }
+            Ok(render_breakdown(&result, top))
         }
         Command::Why { symbol, options } => {
             cargo_why::ensure_supported()?;
             let built = cargo_why::build(&options)?;
             let picked = symbols::pick(symbols::find(&built.read()?, &symbol)?, &symbol)?;
             let report = cargo_why::linker_report(&options, &built, &picked.name)?;
-            Ok(render_why(&why_live::parse(&report)?))
+            let chains = why_live::parse(&report)?;
+            if as_json {
+                return Ok(json::why(&chains)?);
+            }
+            Ok(render_why(&chains))
         }
     }
 }
 
 fn main() -> ExitCode {
     let Cargo::Bonsai(args) = Cargo::parse();
-    let result = run(args.command)
+    let result = run(args.command, args.json)
         .map_err(|e| e.to_string())
         .and_then(|output| {
             io::stdout()

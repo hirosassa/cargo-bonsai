@@ -247,3 +247,23 @@ fn package_flag_scopes_the_answer_to_that_members_build() {
     assert!(stdout(&uses).contains("uses_rt v0.1.0"));
     assert!(!plain.status.success());
 }
+
+#[test]
+fn json_output_lists_the_chain_with_the_requested_flag() {
+    let dir = app_and_dep(
+        "\n[features]\ndefault = []\nfull = [\"rt\"]\nrt = []\n",
+        "\n[dependencies]\ndep = { path = \"../dep\", default-features = false, features = [\"full\"] }\n",
+        "0.1.0",
+    );
+
+    let out = bonsai(
+        &dir.path().join("app/Cargo.toml"),
+        &["features", "dep", "rt", "--json"],
+    );
+
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let first = json.pointer("/chain/0/id").unwrap().as_str().unwrap();
+    assert!(first.contains("feature \"rt\""), "{json}");
+    assert_eq!(json.pointer("/chain/0/requested").unwrap(), false);
+    assert_eq!(json.pointer("/chain/3/requested").unwrap(), true);
+}

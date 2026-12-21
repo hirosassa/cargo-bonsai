@@ -1,8 +1,12 @@
+pub mod breakdown;
 pub mod cargo_args;
 pub mod cargo_build;
 pub mod cargo_messages;
 pub mod cargo_tree;
 pub mod cargo_why;
+pub mod cost;
+pub mod dep_graph;
+pub mod json;
 pub mod report;
 pub mod symbols;
 pub mod timings;

@@ -31,9 +31,22 @@ pub fn run(spec: &str, options: &TreeOptions) -> Result<String, RunError> {
     } else {
         "features,no-dev"
     };
+    tree(&["-e", edges, "--invert", spec], &options.build)
+}
+
+/// Runs `cargo tree -e no-dev --prefix depth`: what the build depends on, top-down.
+///
+/// # Errors
+/// Fails when cargo cannot be run or exits unsuccessfully.
+pub fn run_forward(build: &BuildSelection, with_dev: bool) -> Result<String, RunError> {
+    let edges = if with_dev { "all" } else { "no-dev" };
+    tree(&["-e", edges], build)
+}
+
+fn tree(args: &[&str], build: &BuildSelection) -> Result<String, RunError> {
     let mut cmd = cargo();
-    cmd.args(["tree", "-e", edges, "--prefix", "depth", "--invert", spec]);
-    options.build.apply(&mut cmd);
+    cmd.args(["tree", "--prefix", "depth"]).args(args);
+    build.apply(&mut cmd);
 
     let output = cmd.output()?;
     if !output.status.success() {

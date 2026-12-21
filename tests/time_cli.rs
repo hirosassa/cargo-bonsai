@@ -107,3 +107,31 @@ fn package_and_release_flags_reach_cargo_build() {
     assert!(stdout.contains("only_a v0.1.0"), "{stdout}");
     assert!(!stdout.contains("only_b"), "{stdout}");
 }
+
+#[test]
+fn json_output_has_units_and_the_critical_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "pub fn g() {}\n",
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cargo-bonsai"))
+        .args(["bonsai", "time", "--json", "--manifest-path"])
+        .arg(root.join("app/Cargo.toml"))
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json.pointer("/units/0/name").unwrap(), "app");
+    assert!(json.pointer("/units/0/seconds").unwrap().as_f64().unwrap() > 0.0);
+    assert_eq!(json.pointer("/critical_path/0").unwrap(), "app v0.1.0");
+}

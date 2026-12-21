@@ -1,0 +1,297 @@
+//! Machine-readable (`--json`) renderings of the command results.
+//!
+//! These structs are the output schema; they are separate from the internal types so that
+//! refactoring the latter does not change what scripts see.
+
+use serde::Serialize;
+
+use crate::breakdown::Breakdown;
+use crate::cost::Cost;
+use crate::report::{costliest, shortest_chain, slowest, symbol_and_crate, unit_label};
+use crate::timings::Timings;
+use crate::tree::Chain;
+use crate::why_live;
+
+/// Millisecond precision: more digits only show float noise (`0.32000000000000006`).
+fn rounded(seconds: f64) -> f64 {
+    (seconds * 1000.0).round() / 1000.0
+}
+
+fn to_string<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    Ok(text)
+}
+
+#[derive(Serialize)]
+struct FeatureLink {
+    id: String,
+    requested: bool,
+}
+
+#[derive(Serialize)]
+struct Features {
+    /// From the queried feature (first) to the root cause (last).
+    chain: Vec<FeatureLink>,
+}
+
+/// # Errors
+/// Fails only if serialisation does.
+pub fn features(chain: &Chain) -> Result<String, serde_json::Error> {
+    to_string(&Features {
+        chain: chain
+            .nodes
+            .iter()
+            .map(|n| FeatureLink {
+                id: n.id.to_string(),
+                requested: n.requested,
+            })
+            .collect(),
+    })
+}
+
+#[derive(Serialize)]
+struct TimeUnit {
+    name: String,
+    version: String,
+    target: String,
+    features: Vec<String>,
+    seconds: f64,
+    critical: bool,
+}
+
+#[derive(Serialize)]
+struct Time {
+    build_seconds: f64,
+    critical_path: Vec<String>,
+    /// The slowest units, slowest first.
+    units: Vec<TimeUnit>,
+}
+
+/// # Errors
+/// Fails only if serialisation does.
+pub fn time(timings: &Timings, top: usize) -> Result<String, serde_json::Error> {
+    let critical = timings.critical_path();
+    to_string(&Time {
+        build_seconds: rounded(timings.total()),
+        critical_path: critical
+            .iter()
+            .filter_map(|i| timings.units.iter().find(|u| u.index == *i))
+            .map(unit_label)
+            .collect(),
+        units: slowest(timings, top)
+            .into_iter()
+            .map(|u| TimeUnit {
+                name: u.name.clone(),
+                version: u.version.clone(),
+                target: u.target.clone(),
+                features: u.features.clone(),
+                seconds: rounded(u.duration),
+                critical: critical.contains(&u.index),
+            })
+            .collect(),
+    })
+}
+
+#[derive(Serialize)]
+struct Link {
+    symbol: String,
+    #[serde(rename = "crate")]
+    krate: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Why {
+    /// From the queried symbol (first) to a root (last); empty when the linker gave none.
+    chain: Vec<Link>,
+    root_reason: Option<String>,
+    other_paths: usize,
+}
+
+/// # Errors
+/// Fails only if serialisation does.
+pub fn why(chains: &[why_live::Chain]) -> Result<String, serde_json::Error> {
+    let Some((shortest, other_paths)) = shortest_chain(chains) else {
+        return to_string(&Why {
+            chain: Vec::new(),
+            root_reason: None,
+            other_paths: 0,
+        });
+    };
+    to_string(&Why {
+        chain: shortest
+            .symbols
+            .iter()
+            .map(|s| {
+                let (symbol, krate) = symbol_and_crate(s);
+                Link { symbol, krate }
+            })
+            .collect(),
+        root_reason: shortest.reason.clone(),
+        other_paths,
+    })
+}
+
+#[derive(Serialize)]
+struct Amount {
+    seconds: f64,
+    /// `null` when no binary was built to size.
+    bytes: Option<u64>,
+}
+
+impl Amount {
+    fn of(cost: Cost, sized: bool) -> Self {
+        Self {
+            seconds: rounded(cost.seconds),
+            bytes: sized.then_some(cost.bytes),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Dependency {
+    name: String,
+    version: String,
+    features: Vec<String>,
+    exclusive: Amount,
+    inclusive: Amount,
+    exclusive_crates: usize,
+}
+
+#[derive(Serialize)]
+struct Report {
+    package: String,
+    own: Amount,
+    sized: bool,
+    /// Binary bytes no package claims (std/core/alloc, generics, C code); `null` unsized.
+    unattributed_bytes: Option<u64>,
+    /// Crates in several versions: their bytes are not split between versions.
+    ambiguous_crates: Vec<String>,
+    /// Costliest first, by exclusive time.
+    dependencies: Vec<Dependency>,
+}
+
+/// # Errors
+/// Fails only if serialisation does.
+pub fn report(breakdown: &Breakdown, top: usize) -> Result<String, serde_json::Error> {
+    let sized = breakdown.sized;
+    to_string(&Report {
+        package: breakdown.root.to_string(),
+        own: Amount::of(breakdown.root_cost, sized),
+        sized,
+        unattributed_bytes: sized.then_some(breakdown.unattributed_bytes),
+        ambiguous_crates: breakdown.ambiguous_crates.clone(),
+        dependencies: costliest(breakdown, top)
+            .into_iter()
+            .map(|row| Dependency {
+                name: row.cost.package.name.clone(),
+                version: row.cost.package.version.clone(),
+                features: row.features.clone(),
+                exclusive: Amount::of(row.cost.exclusive, sized),
+                inclusive: Amount::of(row.cost.inclusive, sized),
+                exclusive_crates: row.cost.exclusive_crates,
+            })
+            .collect(),
+    })
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "test code: Value indexing is the idiomatic way to assert on JSON"
+)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::breakdown::breakdown;
+    use crate::dep_graph::parse;
+    use crate::timings;
+
+    fn parsed(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn two_units() -> Timings {
+        timings::parse(
+            r#"const UNIT_DATA = [
+        {"i":0,"name":"app","version":"1.0.0","mode":"todo","target":"","features":[],"start":3.0,"duration":1.0,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null},
+        {"i":1,"name":"dep","version":"2.0.0","mode":"todo","target":"","features":["x"],"start":0.0,"duration":3.0,"unblocked_units":[0],"unblocked_rmeta_units":[],"sections":null}
+    ];
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn time_lists_the_slowest_units_and_marks_the_critical_path() {
+        let timings = two_units();
+
+        let value = parsed(&time(&timings, 1).unwrap());
+
+        let units = value["units"].as_array().unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0]["name"], "dep");
+        assert_eq!(units[0]["features"], json!(["x"]));
+        assert_eq!(units[0]["critical"], true);
+        assert!(value["build_seconds"].as_f64().unwrap() > 3.9);
+        assert_eq!(value["critical_path"], json!(["dep v2.0.0", "app v1.0.0"]));
+    }
+
+    #[test]
+    fn report_gives_null_sizes_without_a_binary_and_numbers_with_one() {
+        let graph = parse("0app v1.0.0\n1dep v2.0.0\n").unwrap();
+        let timings = two_units();
+        let by_crate = BTreeMap::from([("dep".to_owned(), 4096)]);
+
+        let without_binary =
+            parsed(&report(&breakdown(&graph, &timings, None).unwrap(), 5).unwrap());
+        let with_binary =
+            parsed(&report(&breakdown(&graph, &timings, Some(&by_crate)).unwrap(), 5).unwrap());
+
+        assert_eq!(without_binary["sized"], false);
+        assert_eq!(
+            without_binary["dependencies"][0]["exclusive"]["bytes"],
+            Value::Null
+        );
+        assert_eq!(with_binary["package"], "app v1.0.0");
+        assert_eq!(with_binary["dependencies"][0]["name"], "dep");
+        assert_eq!(with_binary["dependencies"][0]["exclusive"]["bytes"], 4096);
+        assert_eq!(with_binary["dependencies"][0]["exclusive_crates"], 1);
+    }
+
+    #[test]
+    fn why_reports_the_shortest_chain_with_crates_and_the_other_path_count() {
+        let chains = [
+            why_live::Chain {
+                symbols: vec!["a::long".into(), "b".into(), "_main".into()],
+                reason: None,
+            },
+            why_live::Chain {
+                symbols: vec!["dep::f".into(), "rust_eh_personality".into()],
+                reason: Some("dont-dead-strip".into()),
+            },
+        ];
+
+        let value = parsed(&why(&chains).unwrap());
+
+        assert_eq!(
+            value["chain"][0],
+            json!({"symbol": "dep::f", "crate": "dep"})
+        );
+        assert_eq!(value["chain"][1]["crate"], Value::Null);
+        assert_eq!(value["root_reason"], "dont-dead-strip");
+        assert_eq!(value["other_paths"], 1);
+    }
+
+    #[test]
+    fn why_without_chains_is_an_empty_chain() {
+        let value = parsed(&why(&[]).unwrap());
+
+        assert_eq!(value["chain"], json!([]));
+        assert_eq!(value["other_paths"], 0);
+    }
+}
