@@ -1,6 +1,6 @@
 //! Cargo flags shared by the subcommands that run a build or inspect one.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Which build to examine; mirrors the matching cargo flags.
@@ -35,11 +35,16 @@ pub struct ResolutionFlags {
 impl BuildSelection {
     /// Adds the selection to a cargo command line.
     pub fn apply(&self, cmd: &mut Command) {
-        if let Some(path) = &self.manifest_path {
-            cmd.arg("--manifest-path").arg(path);
-        }
         for package in &self.package {
             cmd.args(["-p", package]);
+        }
+        self.apply_except_packages(cmd);
+    }
+
+    /// Adds everything but the `-p` selection (for callers that pick the package themselves).
+    pub fn apply_except_packages(&self, cmd: &mut Command) {
+        if let Some(path) = &self.manifest_path {
+            cmd.arg("--manifest-path").arg(path);
         }
         if let Some(features) = &self.features {
             cmd.args(["--features", features]);
@@ -66,4 +71,16 @@ impl BuildSelection {
 #[must_use]
 pub fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+}
+
+/// A cargo command that builds into `target_dir` with no compiler wrapper.
+///
+/// A wrapper such as sccache would serve cached results and hide real costs (or skip a link).
+#[must_use]
+pub fn uncached_cargo(target_dir: &Path) -> Command {
+    let mut cmd = cargo();
+    cmd.env("CARGO_TARGET_DIR", target_dir)
+        .env_remove("RUSTC_WRAPPER")
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "");
+    cmd
 }

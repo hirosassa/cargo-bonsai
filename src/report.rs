@@ -1,7 +1,9 @@
 //! Human-readable rendering of command results.
 
+use crate::symbols;
 use crate::timings::{Timings, Unit};
 use crate::tree::Chain;
+use crate::why_live;
 
 /// Renders a chain: the queried feature first, then each enabler down to the root cause.
 #[must_use]
@@ -75,6 +77,45 @@ pub fn render_timings(timings: &Timings, top: usize) -> String {
     )
 }
 
+fn render_chain_symbols(chain: &why_live::Chain) -> String {
+    let rows: Vec<String> = chain
+        .symbols
+        .iter()
+        .enumerate()
+        .map(|(i, symbol)| {
+            let prefix = if i == 0 { "" } else { "  <- " };
+            let demangled = symbols::demangle(symbol);
+            let krate = demangled
+                .as_deref()
+                .and_then(symbols::crate_of)
+                .map_or_else(String::new, |c| format!("  [{c}]"));
+            let name = demangled.unwrap_or_else(|| symbol.clone());
+            format!("{prefix}{name}{krate}\n")
+        })
+        .collect();
+    let reason = chain
+        .reason
+        .as_ref()
+        .map_or_else(String::new, |r| format!("root: {r}\n"));
+    format!("{}{reason}", rows.concat())
+}
+
+/// Renders the shortest reference chain that keeps a symbol alive, with each link's crate,
+/// and how many other chains there are.
+#[must_use]
+pub fn render_why(chains: &[why_live::Chain]) -> String {
+    let Some(shortest) = chains.iter().min_by_key(|c| c.symbols.len()) else {
+        return String::new();
+    };
+    let others = chains.len().saturating_sub(1);
+    let more = match others {
+        0 => String::new(),
+        1 => "(1 other reference path not shown)\n".to_owned(),
+        n => format!("({n} other reference paths not shown)\n"),
+    };
+    format!("{}{more}", render_chain_symbols(shortest))
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test code")]
 mod tests {
@@ -138,6 +179,44 @@ mod tests {
         assert!(
             text.contains("critical path: first v1.0.0 -> second v1.0.0 -> third v1.0.0"),
             "{text}"
+        );
+    }
+
+    fn chain(symbols: &[&str], reason: Option<&str>) -> why_live::Chain {
+        why_live::Chain {
+            symbols: symbols.iter().map(|s| (*s).to_owned()).collect(),
+            reason: reason.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn why_chain_shows_demangled_names_crates_and_the_root_reason() {
+        let chains = [chain(
+            &[
+                "__RNvNtCslElat0oqjV8_3std5alloc8rust_oom",
+                "l_anon.d6ff487609d11c32c0000927ad67527f.423",
+                "_main",
+            ],
+            Some("initial-undef"),
+        )];
+
+        assert_eq!(
+            render_why(&chains),
+            "std::alloc::rust_oom  [std]\n  <- l_anon.d6ff487609d11c32c0000927ad67527f.423\n  <- _main\nroot: initial-undef\n"
+        );
+    }
+
+    #[test]
+    fn why_shows_the_shortest_path_and_counts_the_rest() {
+        let chains = [
+            chain(&["t", "a", "b", "_main"], None),
+            chain(&["t", "_main"], None),
+            chain(&["t", "c", "_main"], None),
+        ];
+
+        assert_eq!(
+            render_why(&chains),
+            "t\n  <- _main\n(2 other reference paths not shown)\n"
         );
     }
 }

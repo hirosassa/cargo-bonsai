@@ -3,9 +3,12 @@ use std::process::ExitCode;
 
 use cargo_bonsai::cargo_build::{self, BuildError, TimeOptions};
 use cargo_bonsai::cargo_tree::{self, RunError, TreeOptions};
-use cargo_bonsai::report::{render_chain, render_timings};
+use cargo_bonsai::cargo_why::{self, WhyError, WhyOptions};
+use cargo_bonsai::report::{render_chain, render_timings, render_why};
+use cargo_bonsai::symbols;
 use cargo_bonsai::timings;
 use cargo_bonsai::tree::{self, ParseError};
+use cargo_bonsai::why_live;
 use clap::{Args, Parser, Subcommand};
 
 /// Invoked as `cargo bonsai ...`; cargo passes `bonsai` as the first argument.
@@ -41,6 +44,13 @@ enum Command {
         #[command(flatten)]
         options: TimeOptions,
     },
+    /// Show the reference chain that keeps a symbol in the linked binary
+    Why {
+        /// Part of the symbol's demangled name, e.g. `serde_json::de::from_str`
+        symbol: String,
+        #[command(flatten)]
+        options: WhyOptions,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -55,6 +65,14 @@ enum CliError {
     Build(#[from] BuildError),
     #[error(transparent)]
     Timings(#[from] timings::ParseError),
+    #[error(transparent)]
+    Why(#[from] WhyError),
+    #[error(transparent)]
+    Symbols(#[from] symbols::Error),
+    #[error(transparent)]
+    Linker(#[from] why_live::ParseError),
+    #[error(transparent)]
+    Pick(#[from] symbols::PickError),
 }
 
 fn run(cmd: Command) -> Result<String, CliError> {
@@ -72,6 +90,13 @@ fn run(cmd: Command) -> Result<String, CliError> {
         Command::Time { top, options } => {
             let html = cargo_build::run(&options)?;
             Ok(render_timings(&timings::parse(&html)?, top))
+        }
+        Command::Why { symbol, options } => {
+            cargo_why::ensure_supported()?;
+            let built = cargo_why::build(&options)?;
+            let picked = symbols::pick(symbols::find(&built.read()?, &symbol)?, &symbol)?;
+            let report = cargo_why::linker_report(&options, &built, &picked.name)?;
+            Ok(render_why(&why_live::parse(&report)?))
         }
     }
 }

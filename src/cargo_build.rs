@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use crate::cargo_args::{BuildSelection, cargo};
+use crate::cargo_args::{BuildSelection, uncached_cargo};
 
 #[derive(Debug, clap::Args)]
 pub struct TimeOptions {
@@ -30,12 +30,8 @@ pub enum BuildError {
 /// Fails when cargo cannot be run, the build fails, or the report is missing.
 pub fn run(options: &TimeOptions) -> Result<String, BuildError> {
     let target_dir = tempfile::tempdir()?;
-    let mut cmd = cargo();
-    cmd.args(["build", "--timings", "--color", "never"])
-        .env("CARGO_TARGET_DIR", target_dir.path())
-        // A compiler wrapper such as sccache would serve cached results and hide real costs.
-        .env_remove("RUSTC_WRAPPER")
-        .env("CARGO_BUILD_RUSTC_WRAPPER", "");
+    let mut cmd = uncached_cargo(target_dir.path());
+    cmd.args(["build", "--timings", "--color", "never"]);
     if options.release {
         cmd.arg("--release");
     }

@@ -1,6 +1,10 @@
 pub mod cargo_args;
 pub mod cargo_build;
+pub mod cargo_messages;
 pub mod cargo_tree;
+pub mod cargo_why;
 pub mod report;
+pub mod symbols;
 pub mod timings;
 pub mod tree;
+pub mod why_live;
