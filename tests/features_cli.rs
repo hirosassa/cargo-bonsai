@@ -36,39 +36,181 @@ fn stdout(out: &Output) -> String {
     String::from_utf8(out.stdout.clone()).unwrap()
 }
 
+/// Asserts the output has one line per fragment, each line containing its fragment.
+fn assert_chain(out: &Output, fragments: &[&str]) {
+    let text = stdout(out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), fragments.len(), "output:\n{text}");
+    for (line, fragment) in lines.iter().zip(fragments) {
+        assert!(
+            line.contains(fragment),
+            "`{line}` lacks `{fragment}`\noutput:\n{text}"
+        );
+    }
+}
+
+fn app_and_dep(
+    dep_manifest_tail: &str,
+    app_manifest_tail: &str,
+    dep_version: &str,
+) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    krate(
+        dir.path(),
+        "dep",
+        &format!("{}{dep_manifest_tail}", package("dep", dep_version)),
+    );
+    krate(
+        dir.path(),
+        "app",
+        &format!("{}{app_manifest_tail}", package("app", "0.1.0")),
+    );
+    dir
+}
+
 #[test]
 fn explains_feature_enabled_through_umbrella_feature() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    krate(
-        root,
-        "dep",
-        &format!(
-            "{}\n[features]\ndefault = []\nfull = [\"rt\"]\nrt = []\n",
-            package("dep", "0.1.0")
-        ),
-    );
-    krate(
-        root,
-        "app",
-        &format!(
-            "{}\n[dependencies]\ndep = {{ path = \"../dep\", default-features = false, features = [\"full\"] }}\n",
-            package("app", "0.1.0")
-        ),
+    let dir = app_and_dep(
+        "\n[features]\ndefault = []\nfull = [\"rt\"]\nrt = []\n",
+        "\n[dependencies]\ndep = { path = \"../dep\", default-features = false, features = [\"full\"] }\n",
+        "0.1.0",
     );
 
-    let out = bonsai(&root.join("app/Cargo.toml"), &["features", "dep", "rt"]);
+    let out = bonsai(
+        &dir.path().join("app/Cargo.toml"),
+        &["features", "dep", "rt"],
+    );
 
-    assert_eq!(
-        stdout(&out),
-        "dep@0.1.0 feature `rt` is enabled because:\n\
-         \x20 dep@0.1.0/rt <- enabled by dep@0.1.0/full\n\
-         \x20 dep@0.1.0/full <- declared in the manifest of app@0.1.0\n"
+    assert_chain(
+        &out,
+        &[
+            "dep v0.1.0 (",
+            "<- dep v0.1.0 (",
+            "<- app v0.1.0 (",
+            "<- app v0.1.0 (",
+        ],
+    );
+    let text = stdout(&out);
+    assert!(text.contains("feature \"rt\""), "{text}");
+    assert!(text.contains("feature \"full\""), "{text}");
+    assert!(
+        text.trim_end().ends_with("[requested on the command line]"),
+        "{text}"
     );
 }
 
 #[test]
-fn reports_a_defined_but_disabled_feature_and_an_undefined_one_differently() {
+fn a_feature_that_is_not_enabled_is_an_error() {
+    let dir = app_and_dep(
+        "\n[features]\nrt = []\n",
+        "\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "0.1.0",
+    );
+
+    let out = bonsai(
+        &dir.path().join("app/Cargo.toml"),
+        &["features", "dep", "rt"],
+    );
+
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("feature `rt` of `dep` is not enabled (or does not exist)")
+    );
+}
+
+#[test]
+fn dev_dependencies_count_only_with_the_with_dev_flag() {
+    let dir = app_and_dep(
+        "\n[features]\nrt = []\n",
+        "\n[dependencies]\ndep = { path = \"../dep\" }\n\n[dev-dependencies]\ndep = { path = \"../dep\", features = [\"rt\"] }\n",
+        "0.1.0",
+    );
+    let manifest = dir.path().join("app/Cargo.toml");
+
+    let without = bonsai(&manifest, &["features", "dep", "rt"]);
+    let with = bonsai(&manifest, &["features", "dep", "rt", "--with-dev"]);
+
+    assert!(!without.status.success());
+    assert_chain(
+        &with,
+        &["dep v0.1.0 (", "<- app v0.1.0 (", "<- app v0.1.0 ("],
+    );
+}
+
+#[test]
+fn prerelease_path_dependency_is_explained() {
+    let dir = app_and_dep(
+        "\n[features]\nrt = []\n",
+        "\n[dependencies]\ndep = { path = \"../dep\", features = [\"rt\"] }\n",
+        "0.1.0-alpha.1",
+    );
+
+    let out = bonsai(
+        &dir.path().join("app/Cargo.toml"),
+        &["features", "dep", "rt"],
+    );
+
+    assert_chain(
+        &out,
+        &["dep v0.1.0-alpha.1 (", "<- app v0.1.0 (", "<- app v0.1.0 ("],
+    );
+}
+
+#[test]
+fn optional_dependency_is_traced_through_its_declaring_package() {
+    let dir = app_and_dep(
+        "\n[features]\nrt = []\n",
+        "\n[features]\ndefault = [\"net\"]\nnet = [\"dep:dep\"]\n\n[dependencies]\ndep = { path = \"../dep\", optional = true, features = [\"rt\"] }\n",
+        "0.1.0",
+    );
+
+    let out = bonsai(
+        &dir.path().join("app/Cargo.toml"),
+        &["features", "dep", "rt"],
+    );
+
+    assert_chain(
+        &out,
+        &["dep v0.1.0 (", "<- app v0.1.0 (", "<- app v0.1.0 ("],
+    );
+}
+
+#[test]
+fn feature_flags_are_passed_through_to_cargo() {
+    let dir = app_and_dep(
+        "\n[features]\nrt = []\n",
+        "\n[features]\nfast = [\"dep/rt\"]\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "0.1.0",
+    );
+    let manifest = dir.path().join("app/Cargo.toml");
+
+    let off = bonsai(&manifest, &["features", "dep", "rt"]);
+    let on = bonsai(&manifest, &["features", "dep", "rt", "--features", "fast"]);
+
+    assert!(!off.status.success());
+    assert!(stdout(&on).contains("app v0.1.0"));
+}
+
+#[test]
+fn a_package_that_cargo_does_not_know_is_reported() {
+    let dir = app_and_dep(
+        "",
+        "\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "0.1.0",
+    );
+
+    let out = bonsai(
+        &dir.path().join("app/Cargo.toml"),
+        &["features", "nope", "rt"],
+    );
+
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nope"));
+}
+
+#[test]
+fn package_flag_scopes_the_answer_to_that_members_build() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     krate(
@@ -78,155 +220,30 @@ fn reports_a_defined_but_disabled_feature_and_an_undefined_one_differently() {
     );
     krate(
         root,
-        "app",
-        &format!(
-            "{}\n[dependencies]\ndep = {{ path = \"../dep\" }}\n",
-            package("app", "0.1.0")
-        ),
-    );
-    let manifest = root.join("app/Cargo.toml");
-
-    let disabled = bonsai(&manifest, &["features", "dep", "rt"]);
-    let undefined = bonsai(&manifest, &["features", "dep", "nope"]);
-
-    assert!(!disabled.status.success());
-    assert!(
-        String::from_utf8_lossy(&disabled.stderr)
-            .contains("feature `rt` is not enabled for `dep@0.1.0`")
-    );
-    assert!(
-        String::from_utf8_lossy(&undefined.stderr).contains("`dep@0.1.0` has no feature `nope`")
-    );
-}
-
-#[test]
-fn dev_dependency_declaration_is_reported_with_its_kind() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    krate(
-        root,
-        "dep",
-        &format!("{}\n[features]\nrt = []\n", package("dep", "0.1.0")),
-    );
-    krate(
-        root,
-        "app",
-        &format!(
-            "{}\n[dependencies]\ndep = {{ path = \"../dep\" }}\n\n[dev-dependencies]\ndep = {{ path = \"../dep\", features = [\"rt\"] }}\n",
-            package("app", "0.1.0")
-        ),
-    );
-
-    let out = bonsai(&root.join("app/Cargo.toml"), &["features", "dep", "rt"]);
-
-    assert_eq!(
-        stdout(&out),
-        "dep@0.1.0 feature `rt` is enabled because:\n\
-         \x20 dep@0.1.0/rt <- declared in the manifest of app@0.1.0 [dev-dependency]\n"
-    );
-}
-
-#[test]
-fn prerelease_path_dependency_keeps_its_edge() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    krate(
-        root,
-        "dep",
-        &format!("{}\n[features]\nrt = []\n", package("dep", "0.1.0-alpha.1")),
-    );
-    krate(
-        root,
-        "app",
+        "uses_rt",
         &format!(
             "{}\n[dependencies]\ndep = {{ path = \"../dep\", features = [\"rt\"] }}\n",
-            package("app", "0.1.0")
+            package("uses_rt", "0.1.0")
         ),
     );
-
-    let out = bonsai(&root.join("app/Cargo.toml"), &["features", "dep", "rt"]);
-
-    assert_eq!(
-        stdout(&out),
-        "dep@0.1.0-alpha.1 feature `rt` is enabled because:\n\
-         \x20 dep@0.1.0-alpha.1/rt <- declared in the manifest of app@0.1.0\n"
-    );
-}
-
-#[test]
-fn same_name_and_version_from_different_sources_stay_distinct() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let dup = format!("{}\n[features]\nx = []\ny = []\n", package("dup", "0.1.0"));
-    krate(root, "a", &dup);
-    krate(root, "b", &dup);
-    // cargo rejects two path crates with the same name and version, so serve one over git.
-    for args in [
-        &["init", "-q"][..],
-        &["add", "."],
-        &[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.com",
-            "commit",
-            "-q",
-            "-m",
-            "init",
-        ],
-    ] {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(root.join("b"))
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
     krate(
         root,
-        "app",
+        "plain",
         &format!(
-            "{}\n[dependencies]\nd1 = {{ package = \"dup\", path = \"../a\", features = [\"x\"] }}\nd2 = {{ package = \"dup\", git = \"file://{}\", features = [\"y\"] }}\n",
-            package("app", "0.1.0"),
-            root.join("b").display()
+            "{}\n[dependencies]\ndep = {{ path = \"../dep\" }}\n",
+            package("plain", "0.1.0")
         ),
     );
-    let manifest = root.join("app/Cargo.toml");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"dep\", \"uses_rt\", \"plain\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    let manifest = root.join("Cargo.toml");
 
-    let ambiguous = bonsai(&manifest, &["features", "dup", "x"]);
+    let uses = bonsai(&manifest, &["features", "dep", "rt", "-p", "uses_rt"]);
+    let plain = bonsai(&manifest, &["features", "dep", "rt", "-p", "plain"]);
 
-    assert!(!ambiguous.status.success());
-    let stderr = String::from_utf8_lossy(&ambiguous.stderr).into_owned();
-    assert!(stderr.contains("matches several packages"), "{stderr}");
-    assert_eq!(stderr.matches("dup@0.1.0 (").count(), 2, "{stderr}");
-}
-
-#[test]
-fn optional_dependency_is_traced_to_the_feature_that_activates_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    krate(
-        root,
-        "dep",
-        &format!("{}\n[features]\nrt = []\n", package("dep", "0.1.0")),
-    );
-    krate(
-        root,
-        "app",
-        &format!(
-            "{}\n[features]\ndefault = [\"net\"]\nnet = [\"dep:dep\"]\n\n[dependencies]\ndep = {{ path = \"../dep\", optional = true, features = [\"rt\"] }}\n",
-            package("app", "0.1.0")
-        ),
-    );
-
-    let out = bonsai(&root.join("app/Cargo.toml"), &["features", "dep", "rt"]);
-
-    assert_eq!(
-        stdout(&out),
-        "dep@0.1.0 feature `rt` is enabled because:\n\
-         \x20 dep@0.1.0/rt <- enabled by app@0.1.0/dep:dep\n\
-         \x20 app@0.1.0/dep:dep <- enabled by app@0.1.0/net\n\
-         \x20 app@0.1.0/net <- enabled by app@0.1.0/default\n\
-         \x20 app@0.1.0/default <- requested by the user or a workspace member\n"
-    );
+    assert!(stdout(&uses).contains("uses_rt v0.1.0"));
+    assert!(!plain.status.success());
 }

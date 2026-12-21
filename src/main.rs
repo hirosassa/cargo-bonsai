@@ -1,10 +1,9 @@
 use std::io::{self, Write};
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use cargo_bonsai::feature_chain::{self, explain};
-use cargo_bonsai::metadata::{self, LoadError};
+use cargo_bonsai::cargo_tree::{self, RunError, TreeOptions};
 use cargo_bonsai::report::render_chain;
+use cargo_bonsai::tree::{self, ParseError};
 use clap::{Args, Parser, Subcommand};
 
 /// Invoked as `cargo bonsai ...`; cargo passes `bonsai` as the first argument.
@@ -26,33 +25,35 @@ enum Command {
     /// Explain why a crate feature is enabled
     Features {
         /// Crate name, or `name@version` when several versions exist
-        package: String,
+        #[arg(value_name = "CRATE")]
+        krate: String,
         feature: String,
-        #[arg(long)]
-        manifest_path: Option<PathBuf>,
+        #[command(flatten)]
+        tree: TreeOptions,
     },
 }
 
 #[derive(Debug, thiserror::Error)]
 enum CliError {
     #[error(transparent)]
-    Load(#[from] LoadError),
+    Run(#[from] RunError),
     #[error(transparent)]
-    Feature(#[from] feature_chain::Error),
+    Parse(#[from] ParseError),
+    #[error(transparent)]
+    Explain(#[from] tree::Error),
 }
 
 fn run(cmd: Command) -> Result<String, CliError> {
     match cmd {
         Command::Features {
-            package,
+            krate,
             feature,
-            manifest_path,
+            tree: options,
         } => {
-            let metadata = metadata::load(manifest_path.as_deref())?;
-            let graph = metadata::build_graph(&metadata)?;
-            let id = graph.resolve(&package)?;
-            let chain = explain(&graph, &id, &feature)?;
-            Ok(render_chain(&id, &feature, &chain))
+            let text = cargo_tree::run(&krate, &options)?;
+            let graph = tree::parse(&text)?;
+            let chain = tree::explain(&graph, &krate, &feature)?;
+            Ok(render_chain(&chain))
         }
     }
 }
