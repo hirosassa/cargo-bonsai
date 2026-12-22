@@ -59,6 +59,15 @@ struct TimeUnit {
     features: Vec<String>,
     seconds: f64,
     critical: bool,
+    /// Compiler phases; only present with `--sections`, and empty for units without any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sections: Option<Vec<TimeSection>>,
+}
+
+#[derive(Serialize)]
+struct TimeSection {
+    name: String,
+    seconds: f64,
 }
 
 #[derive(Serialize)]
@@ -72,6 +81,18 @@ struct Time {
 /// # Errors
 /// Fails only if serialisation does.
 pub fn time(timings: &Timings, top: usize) -> Result<String, serde_json::Error> {
+    render_time(timings, top, false)
+}
+
+/// Like [`time`], with each unit's compiler phases added as `sections`.
+///
+/// # Errors
+/// Fails only if serialisation does.
+pub fn time_with_sections(timings: &Timings, top: usize) -> Result<String, serde_json::Error> {
+    render_time(timings, top, true)
+}
+
+fn render_time(timings: &Timings, top: usize, sections: bool) -> Result<String, serde_json::Error> {
     let critical = timings.critical_units();
     to_string(&Time {
         build_seconds: rounded(timings.total()),
@@ -86,6 +107,15 @@ pub fn time(timings: &Timings, top: usize) -> Result<String, serde_json::Error> 
                 features: u.features.clone(),
                 seconds: rounded(u.duration),
                 critical: critical.iter().any(|c| c.index == u.index),
+                sections: sections.then(|| {
+                    u.sections
+                        .iter()
+                        .map(|s| TimeSection {
+                            name: s.name.clone(),
+                            seconds: rounded(s.seconds),
+                        })
+                        .collect()
+                }),
             })
             .collect(),
     })
@@ -299,6 +329,24 @@ mod tests {
         assert_eq!(units[0]["critical"], true);
         assert!(value["build_seconds"].as_f64().unwrap() > 3.9);
         assert_eq!(value["critical_path"], json!(["dep v2.0.0", "app v1.0.0"]));
+    }
+
+    #[test]
+    fn time_json_adds_sections_in_milliseconds_only_when_asked() {
+        let timings = timings_of(
+            r#"{"i":0,"name":"solo","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":0.3,"unblocked_units":[],"sections":[["frontend",{"start":0.0,"end":0.1}],["codegen",{"start":0.1,"end":0.3}]]},
+               {"i":1,"name":"libc","version":"0.2.0","mode":"todo","target":"","features":[],"start":0.0,"duration":0.1,"unblocked_units":[],"sections":null}"#,
+        );
+
+        let without = parsed(&time(&timings, 10).unwrap());
+        let with = parsed(&time_with_sections(&timings, 10).unwrap());
+
+        assert!(without["units"][0].get("sections").is_none());
+        assert_eq!(
+            with["units"][0]["sections"],
+            json!([{"name": "frontend", "seconds": 0.1}, {"name": "codegen", "seconds": 0.2}])
+        );
+        assert_eq!(with["units"][1]["sections"], json!([]));
     }
 
     #[test]

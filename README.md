@@ -72,6 +72,11 @@ and `RUSTC_WRAPPER` caches such as sccache are bypassed so nothing is served fro
 cache). Pass `--release` and `--jobs` to match the build you care about. Speeding up
 anything off the critical path will not shorten the build.
 
+Add `--sections` to split each crate's time into the compiler phases cargo reports
+(typically `frontend` and `codegen`), e.g. to tell whether a crate without dependencies is
+front-end or codegen bound. Units that report no phases (some build scripts) just show no
+split; the exact phase names depend on your cargo version.
+
 ## `report`: what does each dependency cost?
 
 ```
