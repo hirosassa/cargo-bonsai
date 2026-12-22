@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use crate::breakdown::Breakdown;
 use crate::cost::Cost;
+use crate::detail::Detail;
 use crate::symbols;
 use crate::timings::Timings;
 use crate::tree::Chain;
@@ -166,11 +167,51 @@ struct Report {
     ambiguous_crates: Vec<String>,
     /// Costliest first, by exclusive time.
     dependencies: Vec<Dependency>,
+    /// Only present with `--by module`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    modules: Option<Modules>,
+    /// Only present with `--duplicates`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duplicates: Option<Vec<DuplicateRow>>,
+}
+
+#[derive(Serialize)]
+struct Modules {
+    depth: usize,
+    /// Largest first; `core`, `alloc` and `compiler_builtins` appear as buckets of their own.
+    rows: Vec<ModuleRow>,
+}
+
+#[derive(Serialize)]
+struct ModuleRow {
+    module: String,
+    bytes: u64,
+}
+
+#[derive(Serialize)]
+struct DuplicateRow {
+    /// The function without its generic arguments.
+    function: String,
+    instances: usize,
+    /// Sum over all instances.
+    bytes: u64,
 }
 
 /// # Errors
 /// Fails only if serialisation does.
 pub fn report(breakdown: &Breakdown, top: usize) -> Result<String, serde_json::Error> {
+    report_with(breakdown, top, &Detail::default())
+}
+
+/// [`report`] plus the module and duplicate views that were asked for.
+///
+/// # Errors
+/// Fails only if serialisation does.
+pub fn report_with(
+    breakdown: &Breakdown,
+    top: usize,
+    detail: &Detail,
+) -> Result<String, serde_json::Error> {
     let sized = breakdown.sized;
     to_string(&Report {
         package: breakdown.root.to_string(),
@@ -190,6 +231,29 @@ pub fn report(breakdown: &Breakdown, top: usize) -> Result<String, serde_json::E
                 exclusive_crates: row.cost.exclusive_crates,
             })
             .collect(),
+        modules: detail.modules.as_ref().map(|m| Modules {
+            depth: m.depth,
+            rows: m
+                .rows
+                .iter()
+                .take(top)
+                .map(|(module, bytes)| ModuleRow {
+                    module: module.clone(),
+                    bytes: *bytes,
+                })
+                .collect(),
+        }),
+        duplicates: detail.duplicates.as_ref().map(|found| {
+            found
+                .iter()
+                .take(top)
+                .map(|d| DuplicateRow {
+                    function: d.function.clone(),
+                    instances: d.instances,
+                    bytes: d.bytes,
+                })
+                .collect()
+        }),
     })
 }
 
@@ -336,5 +400,38 @@ mod tests {
 
         assert_eq!(value["chain"], json!([]));
         assert_eq!(value["other_paths"], 0);
+    }
+
+    #[test]
+    fn report_json_gains_module_and_duplicate_keys_only_when_asked() {
+        use crate::detail::ModuleSizes;
+        use crate::symbols::Duplicate;
+
+        let graph = parse("0app v1.0.0\n1dep v2.0.0\n").unwrap();
+        let result = breakdown(&graph, &two_units(), Some(&BTreeMap::new())).unwrap();
+        let detail = Detail {
+            modules: Some(ModuleSizes {
+                depth: 2,
+                rows: vec![("core::fmt".to_owned(), 900), ("app::run".to_owned(), 10)],
+            }),
+            duplicates: Some(vec![Duplicate {
+                function: "core::ptr::drop_glue".to_owned(),
+                instances: 3,
+                bytes: 300,
+            }]),
+        };
+
+        let plain = parsed(&report(&result, 5).unwrap());
+        let detailed = parsed(&report_with(&result, 1, &detail).unwrap());
+
+        assert!(plain.get("modules").is_none() && plain.get("duplicates").is_none());
+        assert_eq!(
+            detailed["modules"],
+            json!({"depth": 2, "rows": [{"module": "core::fmt", "bytes": 900}]})
+        );
+        assert_eq!(
+            detailed["duplicates"],
+            json!([{"function": "core::ptr::drop_glue", "instances": 3, "bytes": 300}])
+        );
     }
 }

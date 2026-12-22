@@ -122,6 +122,19 @@ several symbols they are listed so you can narrow it down.
 
 ## JSON output
 
+Few or no dependencies (including `no_std` crates)? Size by module instead of by crate:
+
+```sh
+cargo bonsai report --release --by module --depth 2   # biggest modules, e.g. core::fmt
+cargo bonsai report --release --duplicates            # generic functions with many copies
+```
+
+`core`, `alloc` and `compiler_builtins` (`memcpy` and friends) get rows of their own rather
+than disappearing into "not attributed". `--duplicates` strips generic arguments and lists
+the functions with several monomorphized copies, by total size. When a row such as
+`core::fmt` stands out, `cargo bonsai why core::fmt::write` shows which of your functions
+keeps it in the binary.
+
 `--json` works with every command. The schema is separate from the internal types and
 pinned by tests. Durations are seconds rounded to milliseconds; sizes are byte counts,
 `null` when there is no binary to size:

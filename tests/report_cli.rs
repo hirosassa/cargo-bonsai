@@ -185,3 +185,69 @@ fn a_workspace_without_a_package_selection_fails_before_building() {
         "no build should have started"
     );
 }
+
+#[test]
+fn by_module_and_duplicates_add_sections_to_a_binary_report() {
+    let dir = workspace_like(true);
+
+    let text = success_stdout(&report(
+        &dir.path().join("app/Cargo.toml"),
+        &[
+            "--by",
+            "module",
+            "--depth",
+            "2",
+            "--duplicates",
+            "--top",
+            "50",
+        ],
+    ));
+
+    assert!(text.contains("size by module (2 path segments"), "{text}");
+    assert!(
+        text.contains("generic functions instantiated more than once"),
+        "{text}"
+    );
+    assert!(
+        text.contains("excl size"),
+        "the dependency table stays: {text}"
+    );
+}
+
+#[test]
+fn default_json_has_no_module_or_duplicate_keys() {
+    let dir = workspace_like(true);
+
+    let text = success_stdout(&report(&dir.path().join("app/Cargo.toml"), &["--json"]));
+
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        json.get("modules").is_none() && json.get("duplicates").is_none(),
+        "{text}"
+    );
+}
+
+#[test]
+fn json_by_module_lists_modules_and_duplicates() {
+    let dir = workspace_like(true);
+
+    let text = success_stdout(&report(
+        &dir.path().join("app/Cargo.toml"),
+        &["--json", "--by", "module", "--duplicates"],
+    ));
+
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json.pointer("/modules/depth").unwrap(), 2);
+    assert!(json.pointer("/modules/rows/0/bytes").unwrap().is_u64());
+    assert!(json.pointer("/duplicates").unwrap().is_array());
+}
+
+#[test]
+fn by_module_on_a_library_without_a_binary_is_an_error() {
+    let dir = workspace_like(false);
+
+    let out = report(&dir.path().join("app/Cargo.toml"), &["--by", "module"]);
+
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("need a binary to size"));
+}

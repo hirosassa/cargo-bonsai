@@ -95,15 +95,12 @@ pub fn find(binary: &[u8], query: &str) -> Result<Vec<Symbol>, Error> {
     Ok(found.into_iter().collect())
 }
 
-/// Bytes of defined symbols per crate (crate names use `_`, not `-`).
+/// Every defined symbol of `binary` with its size in bytes, as `(mangled name, size)`.
 ///
 /// Mach-O symbols carry no size, so a symbol without one extends to the next symbol in its
 /// section (or the section's end). This is a heuristic, like `cargo-bloat`: inlined code is
-/// charged to the crate it was inlined into.
-///
-/// # Errors
-/// Fails when `binary` is not a recognised object file or the totals overflow.
-pub fn sizes_by_crate(binary: &[u8]) -> Result<BTreeMap<String, u64>, Error> {
+/// charged to the symbol it was inlined into.
+fn symbol_sizes(binary: &[u8]) -> Result<Vec<(String, u64)>, Error> {
     let file = object::File::parse(binary)?;
     // (section, address) -> (declared size, name); aliases at one address count once.
     let mut by_address = BTreeMap::new();
@@ -116,11 +113,11 @@ pub fn sizes_by_crate(binary: &[u8]) -> Result<BTreeMap<String, u64>, Error> {
             .or_insert((symbol.size(), symbol.name()?.to_owned()));
     }
 
-    let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
-    let mut entries = by_address.iter().peekable();
-    while let Some((&(section, address), (declared, name))) = entries.next() {
-        let size = if *declared > 0 {
-            *declared
+    let mut sized = Vec::with_capacity(by_address.len());
+    let mut entries = by_address.into_iter().peekable();
+    while let Some(((section, address), (declared, name))) = entries.next() {
+        let size = if declared > 0 {
+            declared
         } else {
             let next_in_section = entries
                 .peek()
@@ -135,13 +132,177 @@ pub fn sizes_by_crate(binary: &[u8]) -> Result<BTreeMap<String, u64>, Error> {
                 .and_then(|end| end.checked_sub(address))
                 .ok_or(Error::Layout)?
         };
-        let owner = demangle(name)
+        sized.push((name, size));
+    }
+    Ok(sized)
+}
+
+fn add(sizes: &mut BTreeMap<String, u64>, key: String, size: u64) -> Result<(), Error> {
+    let total = sizes.entry(key).or_default();
+    *total = total.checked_add(size).ok_or(Error::Overflow)?;
+    Ok(())
+}
+
+/// Bytes of defined symbols per crate (crate names use `_`, not `-`).
+///
+/// # Errors
+/// Fails when `binary` is not a recognised object file or the totals overflow.
+pub fn sizes_by_crate(binary: &[u8]) -> Result<BTreeMap<String, u64>, Error> {
+    let mut sizes = BTreeMap::new();
+    for (name, size) in symbol_sizes(binary)? {
+        let owner = demangle(&name)
             .and_then(|d| crate_of(&d))
             .unwrap_or_else(|| OTHER.to_owned());
-        let total = sizes.entry(owner).or_default();
-        *total = total.checked_add(size).ok_or(Error::Overflow)?;
+        add(&mut sizes, owner, size)?;
     }
     Ok(sizes)
+}
+
+/// Removes generic arguments (`Vec<T>::push`, `drop_in_place::<T>`) but keeps the `<T as Trait>`
+/// of qualified paths, so every instantiation of one function maps to the same string.
+#[must_use]
+pub fn strip_generics(demangled: &str) -> String {
+    let mut out = String::with_capacity(demangled.len());
+    // One entry per open `<`: true for generic arguments (dropped), false for `<T as Trait>`.
+    let mut open: Vec<bool> = Vec::new();
+    let mut previous = None;
+    for c in demangled.chars() {
+        let dropping = open.iter().any(|generic| *generic);
+        match c {
+            '<' => {
+                let generic =
+                    previous.is_some_and(|p: char| p.is_alphanumeric() || p == '_' || p == ':');
+                if generic && !dropping {
+                    // `f::<T>`: the turbofish separator goes with the arguments.
+                    if out.ends_with("::") {
+                        out.truncate(out.len().saturating_sub(2));
+                    }
+                } else if !dropping {
+                    out.push(c);
+                }
+                open.push(generic);
+            }
+            // `->` of fn-pointer types is no bracket.
+            '>' if previous != Some('-') && !open.is_empty() => {
+                if open.pop() == Some(false) && !dropping {
+                    out.push(c);
+                }
+            }
+            _ if !dropping => out.push(c),
+            _ => {}
+        }
+        previous = Some(c);
+    }
+    out
+}
+
+/// Names the compiler-support library defines without a Rust path (`memcpy`, `__udivti3`, ...).
+fn is_compiler_builtin(symbol: &str) -> bool {
+    // Mach-O adds one more underscore to every name.
+    [Some(symbol), symbol.strip_prefix('_')]
+        .into_iter()
+        .flatten()
+        .any(|name| {
+            matches!(
+                name,
+                "memcpy" | "memmove" | "memset" | "memcmp" | "bcmp" | "__rust_probestack"
+            ) || name.starts_with("__aeabi_")
+                || (name.starts_with("__")
+                    && ["di3", "ti3", "sf2", "df2", "sf3", "df3", "tf3"]
+                        .iter()
+                        .any(|suffix| name.ends_with(suffix)))
+        })
+}
+
+/// The module a symbol lives in: its path without generics, cut to `depth` segments and
+/// never including the function name (`core::fmt::write` at depth 2 is `core::fmt`).
+///
+/// Symbols without a Rust path land in `compiler_builtins` when they are one of its
+/// well-known names, otherwise in [`OTHER`].
+#[must_use]
+pub fn module_of(symbol: &str, depth: usize) -> String {
+    let Some(demangled) = demangle(symbol) else {
+        return if is_compiler_builtin(symbol) {
+            "compiler_builtins".to_owned()
+        } else {
+            OTHER.to_owned()
+        };
+    };
+    let Some(krate) = crate_of(&demangled) else {
+        return OTHER.to_owned();
+    };
+    // The path `crate_of` picked the crate from, so type and trait impls follow the type.
+    let stripped = strip_generics(&demangled);
+    let path = stripped.strip_prefix('<').unwrap_or(&stripped);
+    let path = path.split(" as ").next().unwrap_or(path);
+    let segments: Vec<&str> = path.split("::").collect();
+    let (_, modules) = segments.split_last().unwrap_or((&"", &[]));
+    let keep = depth.max(1).min(modules.len().max(1));
+    let joined = modules
+        .iter()
+        .take(keep)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("::");
+    if joined.starts_with(&krate) {
+        joined
+    } else {
+        krate
+    }
+}
+
+/// Bytes of defined symbols per module, `depth` path segments deep (crate included), with
+/// `core`, `alloc` and `compiler_builtins` as buckets of their own.
+///
+/// # Errors
+/// Fails when `binary` is not a recognised object file or the totals overflow.
+pub fn sizes_by_module(binary: &[u8], depth: usize) -> Result<BTreeMap<String, u64>, Error> {
+    let mut sizes = BTreeMap::new();
+    for (name, size) in symbol_sizes(binary)? {
+        add(&mut sizes, module_of(&name, depth), size)?;
+    }
+    Ok(sizes)
+}
+
+/// One generic function that was instantiated more than once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Duplicate {
+    /// The function without its generic arguments.
+    pub function: String,
+    pub instances: usize,
+    /// Sum of all instances' sizes.
+    pub bytes: u64,
+}
+
+/// Functions present in several monomorphized copies, largest total first.
+///
+/// # Errors
+/// Fails when `binary` is not a recognised object file or the totals overflow.
+pub fn duplicates(binary: &[u8]) -> Result<Vec<Duplicate>, Error> {
+    let mut groups: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+    for (name, size) in symbol_sizes(binary)? {
+        let Some(demangled) = demangle(&name).filter(|d| d.contains("::")) else {
+            continue;
+        };
+        let group = groups.entry(strip_generics(&demangled)).or_default();
+        group.0 = group.0.saturating_add(1);
+        group.1 = group.1.checked_add(size).ok_or(Error::Overflow)?;
+    }
+    let mut found: Vec<Duplicate> = groups
+        .into_iter()
+        .filter(|(_, (instances, _))| *instances > 1)
+        .map(|(function, (instances, bytes))| Duplicate {
+            function,
+            instances,
+            bytes,
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| a.function.cmp(&b.function))
+    });
+    Ok(found)
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -385,6 +546,90 @@ mod tests {
         assert_eq!(
             name_and_crate("tokio::runtime::spawn"),
             ("tokio::runtime::spawn".to_owned(), Some("tokio".to_owned()))
+        );
+    }
+
+    #[test]
+    fn strip_generics_unifies_instantiations_but_keeps_qualified_paths() {
+        for (input, expected) in [
+            ("alloc::vec::Vec<u8>::push", "alloc::vec::Vec::push"),
+            (
+                "alloc::vec::Vec<alloc::vec::Vec<u8>>::push",
+                "alloc::vec::Vec::push",
+            ),
+            (
+                "core::ptr::drop_in_place::<alloc::string::String>",
+                "core::ptr::drop_in_place",
+            ),
+            (
+                "<alloc::vec::Vec<T> as core::ops::drop::Drop>::drop",
+                "<alloc::vec::Vec as core::ops::drop::Drop>::drop",
+            ),
+            (
+                "core::ops::function::FnOnce::call_once<fn(u8) -> u8>",
+                "core::ops::function::FnOnce::call_once",
+            ),
+            ("plain::path", "plain::path"),
+        ] {
+            assert_eq!(strip_generics(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn module_of_cuts_to_depth_and_never_includes_the_function() {
+        let mangled = |p: &str| format!("_ZN{p}17h0123456789abcdefE");
+        let core_fmt = mangled("4core3fmt5write");
+        assert_eq!(module_of(&core_fmt, 2), "core::fmt");
+        assert_eq!(module_of(&core_fmt, 1), "core");
+        // Deeper than the path: stops before the function name.
+        assert_eq!(module_of(&core_fmt, 5), "core::fmt");
+        let vec_push = mangled("5alloc3vec12Vec$LT$T$GT$4push");
+        assert_eq!(module_of(&vec_push, 3), "alloc::vec::Vec");
+    }
+
+    #[test]
+    fn module_of_gives_compiler_builtins_their_own_bucket() {
+        for name in [
+            "memcpy",
+            "_memcpy",
+            "__udivti3",
+            "__aeabi_memcpy",
+            "__rust_probestack",
+        ] {
+            assert_eq!(module_of(name, 2), "compiler_builtins", "{name}");
+        }
+        assert_eq!(module_of("some_c_function", 2), OTHER);
+    }
+
+    #[test]
+    fn module_sizes_add_up_to_the_crate_sizes() {
+        let binary = this_binary();
+
+        let modules = sizes_by_module(&binary, 2).unwrap();
+        let crates = sizes_by_crate(&binary).unwrap();
+
+        let total = |m: &BTreeMap<String, u64>| m.values().sum::<u64>();
+        assert_eq!(total(&modules), total(&crates));
+        assert!(
+            modules.contains_key("core::fmt"),
+            "{:?}",
+            modules.keys().take(30).collect::<Vec<_>>()
+        );
+        assert!(modules.keys().any(|k| k.starts_with("cargo_bonsai::")));
+    }
+
+    #[test]
+    fn duplicates_finds_generic_functions_instantiated_repeatedly() {
+        let found = duplicates(&this_binary()).unwrap();
+
+        assert!(found.iter().all(|d| d.instances > 1));
+        assert!(found.is_sorted_by(|a, b| a.bytes >= b.bytes));
+        assert!(
+            found
+                .iter()
+                .any(|d| d.function.contains("drop_glue") || d.function.contains("drop_in_place")),
+            "{:?}",
+            found.iter().take(5).collect::<Vec<_>>()
         );
     }
 }

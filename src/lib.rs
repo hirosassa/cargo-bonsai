@@ -6,6 +6,7 @@ pub mod cargo_tree;
 pub mod cargo_why;
 pub mod cost;
 pub mod dep_graph;
+pub mod detail;
 pub mod json;
 pub mod symbols;
 pub mod text;
