@@ -1,7 +1,0 @@
-[package]
-name = "pkg-ctor"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-ctor = "1.0.15"

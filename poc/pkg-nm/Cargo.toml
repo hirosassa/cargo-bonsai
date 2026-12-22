@@ -1,7 +1,0 @@
-[package]
-name = "pkg-nm"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-nm-lib = { version = "0.1.0", path = "../nm-lib" }
