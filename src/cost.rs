@@ -42,11 +42,11 @@ pub struct DependencyCost {
 }
 
 /// `package` and everything it transitively depends on.
-fn reach(graph: &DepGraph, package: &Package) -> BTreeSet<Package> {
+fn reach<'a>(graph: &'a DepGraph, package: &'a Package) -> BTreeSet<&'a Package> {
     let mut seen = BTreeSet::new();
     let mut pending = vec![package];
     while let Some(next) = pending.pop() {
-        if seen.insert(next.clone()) {
+        if seen.insert(next) {
             pending.extend(graph.children(next));
         }
     }
@@ -70,10 +70,10 @@ pub fn attribute(
     cost_of: impl Fn(&Package) -> Cost,
 ) -> Result<Vec<DependencyCost>, CostError> {
     let direct = graph.children(root);
-    let reaches: Vec<BTreeSet<Package>> = direct.iter().map(|d| reach(graph, d)).collect();
+    let reaches: Vec<BTreeSet<&Package>> = direct.iter().map(|d| reach(graph, d)).collect();
     // How many direct dependencies reach each package: exclusive means exactly one.
     let mut reached_by: BTreeMap<&Package, usize> = BTreeMap::new();
-    for package in reaches.iter().flatten() {
+    for package in reaches.iter().flatten().copied() {
         let count = reached_by.entry(package).or_default();
         *count = count.saturating_add(1);
     }
@@ -84,13 +84,14 @@ pub fn attribute(
         .map(|(package, own)| {
             let exclusive: Vec<&Package> = own
                 .iter()
+                .copied()
                 .filter(|p| reached_by.get(p).copied() == Some(1))
                 .collect();
             Ok(DependencyCost {
                 package: package.clone(),
                 exclusive: total(exclusive.iter().copied(), &cost_of)?,
                 exclusive_crates: exclusive.len(),
-                inclusive: total(own.iter(), &cost_of)?,
+                inclusive: total(own.iter().copied(), &cost_of)?,
             })
         })
         .collect()

@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::breakdown::Breakdown;
 use crate::cost::Cost;
-use crate::report::{costliest, shortest_chain, slowest, symbol_and_crate, unit_label};
+use crate::symbols;
 use crate::timings::Timings;
 use crate::tree::Chain;
 use crate::why_live;
@@ -71,15 +71,12 @@ struct Time {
 /// # Errors
 /// Fails only if serialisation does.
 pub fn time(timings: &Timings, top: usize) -> Result<String, serde_json::Error> {
-    let critical = timings.critical_path();
+    let critical = timings.critical_units();
     to_string(&Time {
         build_seconds: rounded(timings.total()),
-        critical_path: critical
-            .iter()
-            .filter_map(|i| timings.units.iter().find(|u| u.index == *i))
-            .map(unit_label)
-            .collect(),
-        units: slowest(timings, top)
+        critical_path: critical.iter().map(ToString::to_string).collect(),
+        units: timings
+            .slowest(top)
             .into_iter()
             .map(|u| TimeUnit {
                 name: u.name.clone(),
@@ -87,7 +84,7 @@ pub fn time(timings: &Timings, top: usize) -> Result<String, serde_json::Error> 
                 target: u.target.clone(),
                 features: u.features.clone(),
                 seconds: rounded(u.duration),
-                critical: critical.contains(&u.index),
+                critical: critical.iter().any(|c| c.index == u.index),
             })
             .collect(),
     })
@@ -111,7 +108,7 @@ struct Why {
 /// # Errors
 /// Fails only if serialisation does.
 pub fn why(chains: &[why_live::Chain]) -> Result<String, serde_json::Error> {
-    let Some((shortest, other_paths)) = shortest_chain(chains) else {
+    let Some((shortest, other_paths)) = why_live::shortest(chains) else {
         return to_string(&Why {
             chain: Vec::new(),
             root_reason: None,
@@ -123,7 +120,7 @@ pub fn why(chains: &[why_live::Chain]) -> Result<String, serde_json::Error> {
             .symbols
             .iter()
             .map(|s| {
-                let (symbol, krate) = symbol_and_crate(s);
+                let (symbol, krate) = symbols::name_and_crate(s);
                 Link { symbol, krate }
             })
             .collect(),
@@ -181,7 +178,8 @@ pub fn report(breakdown: &Breakdown, top: usize) -> Result<String, serde_json::E
         sized,
         unattributed_bytes: sized.then_some(breakdown.unattributed_bytes),
         ambiguous_crates: breakdown.ambiguous_crates.clone(),
-        dependencies: costliest(breakdown, top)
+        dependencies: breakdown
+            .costliest(top)
             .into_iter()
             .map(|row| Dependency {
                 name: row.cost.package.name.clone(),
@@ -209,21 +207,19 @@ mod tests {
     use super::*;
     use crate::breakdown::breakdown;
     use crate::dep_graph::parse;
-    use crate::timings;
+    use crate::test_support::timings_of;
 
     fn parsed(text: &str) -> Value {
         serde_json::from_str(text).unwrap()
     }
 
     fn two_units() -> Timings {
-        timings::parse(
-            r#"const UNIT_DATA = [
+        timings_of(
+            r#"
         {"i":0,"name":"app","version":"1.0.0","mode":"todo","target":"","features":[],"start":3.0,"duration":1.0,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null},
         {"i":1,"name":"dep","version":"2.0.0","mode":"todo","target":"","features":["x"],"start":0.0,"duration":3.0,"unblocked_units":[0],"unblocked_rmeta_units":[],"sections":null}
-    ];
-"#,
+    "#,
         )
-        .unwrap()
     }
 
     #[test]
@@ -261,6 +257,53 @@ mod tests {
         assert_eq!(with_binary["dependencies"][0]["name"], "dep");
         assert_eq!(with_binary["dependencies"][0]["exclusive"]["bytes"], 4096);
         assert_eq!(with_binary["dependencies"][0]["exclusive_crates"], 1);
+    }
+
+    #[test]
+    fn time_json_is_pinned() {
+        let value = parsed(&time(&two_units(), 10).unwrap());
+
+        assert_eq!(
+            value,
+            json!({
+                "build_seconds": 4.0,
+                "critical_path": ["dep v2.0.0", "app v1.0.0"],
+                "units": [
+                    {"name": "dep", "version": "2.0.0", "target": "", "features": ["x"], "seconds": 3.0, "critical": true},
+                    {"name": "app", "version": "1.0.0", "target": "", "features": [], "seconds": 1.0, "critical": true}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn report_json_is_pinned() {
+        let graph = parse("0app v1.0.0\n1dep v2.0.0\n").unwrap();
+        let by_crate = BTreeMap::from([("dep".to_owned(), 4096)]);
+        let result = breakdown(&graph, &two_units(), Some(&by_crate)).unwrap();
+
+        let value = parsed(&report(&result, 5).unwrap());
+
+        assert_eq!(
+            value,
+            json!({
+                "package": "app v1.0.0",
+                "own": {"seconds": 1.0, "bytes": 0},
+                "sized": true,
+                "unattributed_bytes": 0,
+                "ambiguous_crates": [],
+                "dependencies": [
+                    {
+                        "name": "dep",
+                        "version": "2.0.0",
+                        "features": ["x"],
+                        "exclusive": {"seconds": 3.0, "bytes": 4096},
+                        "inclusive": {"seconds": 3.0, "bytes": 4096},
+                        "exclusive_crates": 1
+                    }
+                ]
+            })
+        );
     }
 
     #[test]

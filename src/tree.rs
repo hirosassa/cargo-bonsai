@@ -6,6 +6,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map};
 use std::fmt;
 
+use crate::tree_lines::{Line, split_lines};
+
+pub use crate::tree_lines::ParseError;
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NodeId(String);
 
@@ -42,70 +46,10 @@ pub struct EnablerGraph {
     tops: Vec<NodeId>,
 }
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum ParseError {
-    #[error("malformed line in `cargo tree` output: `{0}`")]
-    BadLine(String),
-    #[error("`{0}` would enable itself (several versions of one crate print identically)")]
-    SelfReference(String),
-    #[error("`{0}` is referenced but never expanded in `cargo tree` output")]
-    UnresolvedReference(String),
-}
-
-/// One `--prefix depth` line, split into its parts.
-pub(crate) struct Line<'a> {
-    pub(crate) raw: &'a str,
-    pub(crate) depth: usize,
-    /// Text without the trailing `(*)` / `(command-line)` notes.
-    pub(crate) text: &'a str,
-    pub(crate) requested: bool,
-    /// `(*)`: this node was already expanded elsewhere.
-    pub(crate) reference: bool,
-}
-
-impl Line<'_> {
-    /// `(crate, feature)` for a feature line.
-    fn feature(&self) -> Option<(&str, &str)> {
-        let (package_name, tail) = self.text.split_once(" feature \"")?;
-        Some((package_name, tail.strip_suffix('"')?))
-    }
-}
-
-/// Strips a trailing ` (<note>)` and reports whether it was present.
-fn strip_note<'a>(text: &'a str, note: &str) -> (&'a str, bool) {
-    let suffix = format!(" ({note})");
-    text.strip_suffix(&suffix)
-        .map_or((text, false), |rest| (rest, true))
-}
-
-pub(crate) fn split_lines(text: &str) -> Result<Vec<Line<'_>>, ParseError> {
-    let mut lines = Vec::new();
-    let mut previous_depth = None::<usize>;
-    for raw in text.lines().filter(|l| !l.trim().is_empty()) {
-        let bad = || ParseError::BadLine(raw.to_owned());
-        let digits = raw.bytes().take_while(u8::is_ascii_digit).count();
-        let (depth, rest) = raw.split_at_checked(digits).ok_or_else(bad)?;
-        let depth: usize = depth.parse().map_err(|_| bad())?;
-        // A line may be at most one level deeper than the previous one.
-        let max_depth = previous_depth.map_or(Some(0), |d| d.checked_add(1));
-        if rest.is_empty() || max_depth.is_none_or(|max| depth > max) {
-            return Err(bad());
-        }
-        previous_depth = Some(depth);
-
-        // `(*)` and `(command-line)` may appear in either order.
-        let (rest, reference_a) = strip_note(rest, "*");
-        let (rest, requested) = strip_note(rest, "command-line");
-        let (rest, reference_b) = strip_note(rest, "*");
-        lines.push(Line {
-            raw,
-            depth,
-            text: rest,
-            requested,
-            reference: reference_a || reference_b,
-        });
-    }
-    Ok(lines)
+/// `(crate, feature)` for a feature line.
+fn feature_of<'a>(line: &Line<'a>) -> Option<(&'a str, &'a str)> {
+    let (package_name, tail) = line.text.split_once(" feature \"")?;
+    Some((package_name, tail.strip_suffix('"')?))
 }
 
 /// Parses `--prefix depth` output.
@@ -117,7 +61,7 @@ pub fn parse(text: &str) -> Result<EnablerGraph, ParseError> {
 
     // Cargo prints no version on feature lines, so first learn which packages exist.
     let mut packages_by_name: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for line in lines.iter().filter(|l| l.feature().is_none()) {
+    for line in lines.iter().filter(|l| feature_of(l).is_none()) {
         if let Some(name) = line.text.split_whitespace().next() {
             packages_by_name.entry(name).or_default().insert(line.text);
         }
@@ -132,35 +76,7 @@ pub fn parse(text: &str) -> Result<EnablerGraph, ParseError> {
     for line in &lines {
         stack.truncate(line.depth);
 
-        let node = if let Some((package_name, name)) = line.feature() {
-            let owner = graph
-                .nearest_owner(package_name, &stack)
-                .or_else(|| unique_package(&packages_by_name, package_name))
-                .unwrap_or_else(|| NodeId(package_name.to_owned()));
-            Node {
-                id: NodeId(format!("{owner} feature \"{name}\"")),
-                kind: NodeKind::Feature {
-                    name: name.to_owned(),
-                },
-                package_name: package_name.to_owned(),
-                requested: line.requested,
-                owner,
-            }
-        } else {
-            let id = NodeId(line.text.to_owned());
-            let package_name = line
-                .text
-                .split_whitespace()
-                .next()
-                .ok_or_else(|| ParseError::BadLine(line.raw.to_owned()))?;
-            Node {
-                kind: NodeKind::Package,
-                package_name: package_name.to_owned(),
-                requested: line.requested,
-                owner: id.clone(),
-                id,
-            }
-        };
+        let node = node_for(line, &graph, &stack, &packages_by_name)?;
 
         let id = node.id.clone();
         match stack.last() {
@@ -187,6 +103,43 @@ pub fn parse(text: &str) -> Result<EnablerGraph, ParseError> {
         Some(missing) => Err(ParseError::UnresolvedReference(missing.to_string())),
         None => Ok(graph),
     }
+}
+
+/// Builds the node a line stands for.
+fn node_for(
+    line: &Line<'_>,
+    graph: &EnablerGraph,
+    stack: &[NodeId],
+    packages_by_name: &BTreeMap<&str, BTreeSet<&str>>,
+) -> Result<Node, ParseError> {
+    if let Some((package_name, name)) = feature_of(line) {
+        let owner = graph
+            .nearest_owner(package_name, stack)
+            .or_else(|| unique_package(packages_by_name, package_name))
+            .unwrap_or_else(|| NodeId(package_name.to_owned()));
+        return Ok(Node {
+            id: NodeId(format!("{owner} feature \"{name}\"")),
+            kind: NodeKind::Feature {
+                name: name.to_owned(),
+            },
+            package_name: package_name.to_owned(),
+            requested: line.requested,
+            owner,
+        });
+    }
+    let id = NodeId(line.text.to_owned());
+    let package_name = line
+        .text
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| ParseError::BadLine(line.raw.to_owned()))?;
+    Ok(Node {
+        kind: NodeKind::Package,
+        package_name: package_name.to_owned(),
+        requested: line.requested,
+        owner: id.clone(),
+        id,
+    })
 }
 
 /// The only package line of crate `name` in the whole output, if there is exactly one.

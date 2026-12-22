@@ -2,20 +2,15 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 #![expect(clippy::unwrap_used, reason = "test code")]
 
-use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
-fn write(path: &Path, content: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, content).unwrap();
-}
+pub mod support;
+
+use support::{bonsai, manifest, success_stdout, write};
 
 fn project(root: &Path) {
-    write(
-        &root.join("dep/Cargo.toml"),
-        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    );
+    write(&root.join("dep/Cargo.toml"), &manifest("dep", "0.1.0", ""));
     write(
         &root.join("dep/src/lib.rs"),
         "#[inline(never)]\npub fn marker_fn(x: u64) -> u64 { x.wrapping_mul(31) }\n\
@@ -23,7 +18,11 @@ fn project(root: &Path) {
     );
     write(
         &root.join("app/Cargo.toml"),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        &manifest(
+            "app",
+            "0.1.0",
+            "\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        ),
     );
     write(
         &root.join("app/src/main.rs"),
@@ -36,8 +35,8 @@ fn why(root: &Path, query: &str) -> Output {
 }
 
 fn why_with(manifest: &Path, query: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cargo-bonsai"))
-        .args(["bonsai", "why", query, "--release", "--manifest-path"])
+    bonsai()
+        .args(["why", query, "--release", "--manifest-path"])
         .arg(manifest)
         .args(args)
         .envs(env.iter().copied())
@@ -46,12 +45,7 @@ fn why_with(manifest: &Path, query: &str, args: &[&str], env: &[(&str, &str)]) -
 }
 
 fn assert_chain_through(out: &Output, first: &str, then: &str) {
-    let stdout = String::from_utf8(out.stdout.clone()).unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let stdout = success_stdout(out);
     assert!(stdout.starts_with(first), "{stdout}");
     assert!(stdout.contains(then), "{stdout}");
 }
@@ -63,12 +57,7 @@ fn explains_what_keeps_a_dependency_function_in_the_binary() {
 
     let out = why(dir.path(), "dep::marker_fn");
 
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let stdout = success_stdout(&out);
     assert!(stdout.starts_with("dep::marker_fn  [dep]"), "{stdout}");
     assert!(stdout.contains("app::main  [app]"), "{stdout}");
 }
@@ -85,12 +74,7 @@ fn json_output_gives_the_chain_with_crates() {
         &[],
     );
 
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&success_stdout(&out)).unwrap();
     assert_eq!(json.pointer("/chain/0/symbol").unwrap(), "dep::marker_fn");
     assert_eq!(json.pointer("/chain/0/crate").unwrap(), "dep");
     assert!(json.pointer("/other_paths").unwrap().is_u64());
@@ -126,10 +110,7 @@ fn an_ambiguous_query_lists_candidates() {
 fn a_package_with_both_a_lib_and_a_bin_needs_no_bin_flag() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    write(
-        &root.join("app/Cargo.toml"),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    );
+    write(&root.join("app/Cargo.toml"), &manifest("app", "0.1.0", ""));
     write(
         &root.join("app/src/lib.rs"),
         "#[inline(never)]\npub fn lib_marker(x: u64) -> u64 { x.wrapping_mul(31) }\n",
@@ -202,7 +183,10 @@ fn an_explicit_host_target_still_finds_the_bundled_lld() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     project(root);
-    let rustc = Command::new("rustc").arg("-vV").output().unwrap();
+    let rustc = std::process::Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .unwrap();
     let host = String::from_utf8(rustc.stdout)
         .unwrap()
         .lines()

@@ -9,7 +9,7 @@ use crate::why_live;
 
 /// Renders a chain: the queried feature first, then each enabler down to the root cause.
 #[must_use]
-pub fn render_chain(chain: &Chain) -> String {
+pub fn features(chain: &Chain) -> String {
     let lines: Vec<String> = chain
         .nodes
         .iter()
@@ -27,16 +27,8 @@ pub fn render_chain(chain: &Chain) -> String {
     lines.concat()
 }
 
-pub(crate) fn unit_label(unit: &Unit) -> String {
-    if unit.target.is_empty() {
-        format!("{} v{}", unit.name, unit.version)
-    } else {
-        format!("{} v{} @ {}", unit.name, unit.version, unit.target)
-    }
-}
-
-fn render_unit(unit: &Unit, critical: &[usize]) -> String {
-    let marker = if critical.contains(&unit.index) {
+fn render_unit(unit: &Unit, critical: &[&Unit]) -> String {
+    let marker = if critical.iter().any(|c| c.index == unit.index) {
         '*'
     } else {
         ' '
@@ -46,71 +38,26 @@ fn render_unit(unit: &Unit, critical: &[usize]) -> String {
     } else {
         format!("  [{}]", unit.features.join(","))
     };
-    format!(
-        "{marker} {:>6.2}s  {}{features}\n",
-        unit.duration,
-        unit_label(unit)
-    )
+    format!("{marker} {:>6.2}s  {unit}{features}\n", unit.duration)
 }
 
 /// Renders the slowest units of a build, marking those on the critical path with `*`,
 /// followed by the critical path itself.
 #[must_use]
-pub fn render_timings(timings: &Timings, top: usize) -> String {
-    let critical = timings.critical_path();
-    let rows: Vec<String> = slowest(timings, top)
+pub fn time(timings: &Timings, top: usize) -> String {
+    let critical = timings.critical_units();
+    let rows: Vec<String> = timings
+        .slowest(top)
         .into_iter()
         .map(|u| render_unit(u, &critical))
         .collect();
-    let path: Vec<String> = critical
-        .iter()
-        .filter_map(|i| timings.units.iter().find(|u| u.index == *i))
-        .map(unit_label)
-        .collect();
+    let path: Vec<String> = critical.iter().map(ToString::to_string).collect();
     format!(
         "{}\nbuild took {:.2}s; durations are wall-clock and overlap; * = on the critical path\ncritical path: {}\n",
         rows.concat(),
         timings.total(),
         path.join(" -> ")
     )
-}
-
-/// A linker-reported symbol, demangled, with the crate it belongs to (when it has a path).
-pub(crate) fn symbol_and_crate(symbol: &str) -> (String, Option<String>) {
-    // lld prints names already demangled; Apple's `ld` prints mangled ones.
-    let name = symbols::demangle(symbol).unwrap_or_else(|| symbol.to_owned());
-    let krate = name
-        .contains("::")
-        .then(|| symbols::crate_of(&name))
-        .flatten();
-    (name, krate)
-}
-
-/// The chain `render_why` shows, and how many others there are.
-pub(crate) fn shortest_chain(chains: &[why_live::Chain]) -> Option<(&why_live::Chain, usize)> {
-    let shortest = chains.iter().min_by_key(|c| c.symbols.len())?;
-    Some((shortest, chains.len().saturating_sub(1)))
-}
-
-/// The `top` slowest units, slowest first.
-pub(crate) fn slowest(timings: &Timings, top: usize) -> Vec<&Unit> {
-    let mut units: Vec<&Unit> = timings.units.iter().collect();
-    units.sort_by(|a, b| b.duration.total_cmp(&a.duration));
-    units.truncate(top);
-    units
-}
-
-/// The `top` dependencies with the largest exclusive build time, largest first.
-pub(crate) fn costliest(breakdown: &Breakdown, top: usize) -> Vec<&Row> {
-    let mut rows: Vec<&Row> = breakdown.rows.iter().collect();
-    rows.sort_by(|a, b| {
-        b.cost
-            .exclusive
-            .seconds
-            .total_cmp(&a.cost.exclusive.seconds)
-    });
-    rows.truncate(top);
-    rows
 }
 
 fn render_chain_symbols(chain: &why_live::Chain) -> String {
@@ -120,7 +67,7 @@ fn render_chain_symbols(chain: &why_live::Chain) -> String {
         .enumerate()
         .map(|(i, symbol)| {
             let prefix = if i == 0 { "" } else { "  <- " };
-            let (name, krate) = symbol_and_crate(symbol);
+            let (name, krate) = symbols::name_and_crate(symbol);
             let krate = krate.map_or_else(String::new, |c| format!("  [{c}]"));
             format!("{prefix}{name}{krate}\n")
         })
@@ -135,8 +82,8 @@ fn render_chain_symbols(chain: &why_live::Chain) -> String {
 /// Renders the shortest reference chain that keeps a symbol alive, with each link's crate,
 /// and how many other chains there are.
 #[must_use]
-pub fn render_why(chains: &[why_live::Chain]) -> String {
-    let Some((shortest, others)) = shortest_chain(chains) else {
+pub fn why(chains: &[why_live::Chain]) -> String {
+    let Some((shortest, others)) = why_live::shortest(chains) else {
         return String::new();
     };
     let more = match others {
@@ -195,49 +142,61 @@ fn render_row(row: &Row, with_sizes: bool) -> String {
     )
 }
 
+/// The parts of the report that differ between a sized (binary built) and an unsized run.
+struct SizeText {
+    header: String,
+    own: String,
+    unclaimed: String,
+    caveat: &'static str,
+}
+
+fn size_text(breakdown: &Breakdown) -> SizeText {
+    if !breakdown.sized {
+        return SizeText {
+            header: String::new(),
+            own: String::new(),
+            unclaimed: String::new(),
+            caveat: "times are wall-clock sums, so treat them as a guide for where to look (no binary was built, so no sizes)",
+        };
+    }
+    let versions = if breakdown.ambiguous_crates.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; several versions, so not split: {}",
+            breakdown.ambiguous_crates.join(", ")
+        )
+    };
+    SizeText {
+        header: format!("{:>10}  {:>10}  ", "excl size", "incl size"),
+        own: format!(", {}", format_bytes(breakdown.root_cost.bytes)),
+        unclaimed: format!(
+            "not attributed to any package: {} (std/core/alloc, generics they instantiate, C code{versions})\n",
+            format_bytes(breakdown.unattributed_bytes)
+        ),
+        caveat: "times are wall-clock sums and sizes come from symbol names, so treat them as a guide for where to look",
+    }
+}
+
 /// Renders one line per direct dependency, the costliest (by exclusive time) first.
 ///
 /// *excl* is what removing the dependency would save; *incl* also counts crates shared
 /// with other dependencies.
 #[must_use]
-pub fn render_breakdown(breakdown: &Breakdown, top: usize) -> String {
-    let size_header = if breakdown.sized {
-        format!("{:>10}  {:>10}  ", "excl size", "incl size")
-    } else {
-        String::new()
-    };
-    let lines: Vec<String> = costliest(breakdown, top)
+pub fn report(breakdown: &Breakdown, top: usize) -> String {
+    let SizeText {
+        header,
+        own,
+        unclaimed,
+        caveat,
+    } = size_text(breakdown);
+    let lines: Vec<String> = breakdown
+        .costliest(top)
         .into_iter()
         .map(|r| render_row(r, breakdown.sized))
         .collect();
-    let own_size = if breakdown.sized {
-        format!(", {}", format_bytes(breakdown.root_cost.bytes))
-    } else {
-        String::new()
-    };
-    let unclaimed = if breakdown.sized {
-        let versions = if breakdown.ambiguous_crates.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "; several versions, so not split: {}",
-                breakdown.ambiguous_crates.join(", ")
-            )
-        };
-        format!(
-            "not attributed to any package: {} (std/core/alloc, generics they instantiate, C code{versions})\n",
-            format_bytes(breakdown.unattributed_bytes)
-        )
-    } else {
-        String::new()
-    };
-    let caveat = if breakdown.sized {
-        "times are wall-clock sums and sizes come from symbol names, so treat them as a guide for where to look"
-    } else {
-        "times are wall-clock sums, so treat them as a guide for where to look (no binary was built, so no sizes)"
-    };
     format!(
-        "{:>9}  {:>9}  {size_header}{:>6}  dependency of {}\n{}{} itself: {:.2}s{own_size}\n{unclaimed}excl = only through that dependency (what removing it would save); incl = also counts crates shared with others\n{caveat}\n",
+        "{:>9}  {:>9}  {header}{:>6}  dependency of {}\n{}{} itself: {:.2}s{own}\n{unclaimed}excl = only through that dependency (what removing it would save); incl = also counts crates shared with others\n{caveat}\n",
         "excl time",
         "incl time",
         "crates",
@@ -252,11 +211,7 @@ pub fn render_breakdown(breakdown: &Breakdown, top: usize) -> String {
 #[expect(clippy::unwrap_used, reason = "test code")]
 mod tests {
     use super::*;
-    use crate::timings;
-
-    fn timings_of(units: &str) -> Timings {
-        timings::parse(&format!("const UNIT_DATA = [{units}];")).unwrap()
-    }
+    use crate::test_support::timings_of;
 
     #[test]
     fn lists_the_slowest_first_with_features_and_critical_path_marks() {
@@ -266,7 +221,7 @@ mod tests {
                {"i":2,"name":"gen","version":"0.1.0","mode":"run-custom-build","target":" build-script (run)","features":[],"start":0.0,"duration":0.1,"unblocked_units":[]}"#,
         );
 
-        let text = render_timings(&timings, 2);
+        let text = time(&timings, 2);
 
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
@@ -287,7 +242,7 @@ mod tests {
                {"i":3,"name":"app","version":"0.1.0","mode":"todo","target":" app \"bin\"","features":[],"start":0.6,"duration":0.05,"unblocked_units":[]}"#,
         );
 
-        let text = render_timings(&timings, 10);
+        let text = time(&timings, 10);
 
         assert!(text.contains("libc v0.2.1 @ build-script\n"), "{text}");
         assert!(
@@ -306,7 +261,7 @@ mod tests {
                {"i":2,"name":"third","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.2,"duration":5.0,"unblocked_units":[]}"#,
         );
 
-        let text = render_timings(&timings, 1);
+        let text = time(&timings, 1);
 
         assert!(
             text.contains("critical path: first v1.0.0 -> second v1.0.0 -> third v1.0.0"),
@@ -333,7 +288,7 @@ mod tests {
         )];
 
         assert_eq!(
-            render_why(&chains),
+            why(&chains),
             "std::alloc::rust_oom  [std]\n  <- l_anon.d6ff487609d11c32c0000927ad67527f.423\n  <- _main\nroot: initial-undef\n"
         );
     }
@@ -350,7 +305,7 @@ mod tests {
         )];
 
         assert_eq!(
-            render_why(&chains),
+            why(&chains),
             "std::alloc::rust_oom  [std]\n  <- .data.rel.ro..Lanon.1.2\n  <- rust_eh_personality\n"
         );
     }
@@ -364,7 +319,7 @@ mod tests {
         ];
 
         assert_eq!(
-            render_why(&chains),
+            why(&chains),
             "t\n  <- _main\n(2 other reference paths not shown)\n"
         );
     }
@@ -385,7 +340,7 @@ mod tests {
         let sizes = BTreeMap::from([("big".to_owned(), 2048), ("leaf".to_owned(), 1024)]);
         let result = breakdown(&graph, &timings, Some(&sizes)).unwrap();
 
-        let text = render_breakdown(&result, 10);
+        let text = report(&result, 10);
 
         let lines: Vec<&str> = text.lines().collect();
         let (header, big, small) = (
@@ -413,11 +368,67 @@ mod tests {
         let graph = parse("0app v1.0.0\n1dep v1.0.0\n").unwrap();
         let result = breakdown(&graph, &timings_of(""), None).unwrap();
 
-        let text = render_breakdown(&result, 10);
+        let text = report(&result, 10);
 
         assert!(!text.contains("excl size"), "{text}");
         assert!(!text.contains("-0.00"), "{text}");
         assert!(!text.contains("\n\n"), "{text}");
+    }
+
+    #[test]
+    fn render_timings_text_is_pinned() {
+        let timings = timings_of(
+            r#"{"i":0,"name":"fast","version":"1.0.0","mode":"todo","features":[],"start":0.0,"duration":0.5,"unblocked_units":[1]},
+               {"i":1,"name":"slow","version":"2.0.0","mode":"todo","features":["rt","net"],"start":0.5,"duration":3.0,"unblocked_units":[]},
+               {"i":2,"name":"gen","version":"0.1.0","mode":"run-custom-build","target":" build-script (run)","features":[],"start":0.0,"duration":0.1,"unblocked_units":[]}"#,
+        );
+
+        assert_eq!(
+            time(&timings, 10),
+            "*   3.00s  slow v2.0.0  [rt,net]\n*   0.50s  fast v1.0.0\n    0.10s  gen v0.1.0 @ build-script (run)\n\nbuild took 3.50s; durations are wall-clock and overlap; * = on the critical path\ncritical path: fast v1.0.0 -> slow v2.0.0\n"
+        );
+    }
+
+    #[test]
+    fn render_breakdown_sized_text_is_pinned() {
+        use crate::breakdown::breakdown;
+        use crate::dep_graph::parse;
+        use std::collections::BTreeMap;
+
+        let graph = parse("0app v1.0.0\n1small v1.0.0\n1big v2.0.0\n2leaf v1.0.0\n").unwrap();
+        let timings = timings_of(
+            r#"{"i":0,"name":"app","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":1.0,"sections":null},
+               {"i":1,"name":"small","version":"1.0.0","mode":"todo","target":"","features":["x"],"start":0.0,"duration":0.5,"sections":null},
+               {"i":2,"name":"big","version":"2.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":2.0,"sections":null},
+               {"i":3,"name":"leaf","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":1.0,"sections":null}"#,
+        );
+        let sizes = BTreeMap::from([("big".to_owned(), 2048), ("leaf".to_owned(), 1024)]);
+        let result = breakdown(&graph, &timings, Some(&sizes)).unwrap();
+
+        assert_eq!(
+            report(&result, 10),
+            "excl time  incl time   excl size   incl size  crates  dependency of app v1.0.0\n    3.00s      3.00s     3.0 KiB     3.0 KiB       2  big v2.0.0\n    0.50s      0.50s         0 B         0 B       1  small v1.0.0  [x]\napp itself: 1.00s, 0 B\nnot attributed to any package: 0 B (std/core/alloc, generics they instantiate, C code)\nexcl = only through that dependency (what removing it would save); incl = also counts crates shared with others\ntimes are wall-clock sums and sizes come from symbol names, so treat them as a guide for where to look\n"
+        );
+    }
+
+    #[test]
+    fn render_breakdown_unsized_text_is_pinned() {
+        use crate::breakdown::breakdown;
+        use crate::dep_graph::parse;
+
+        let graph = parse("0app v1.0.0\n1small v1.0.0\n1big v2.0.0\n2leaf v1.0.0\n").unwrap();
+        let timings = timings_of(
+            r#"{"i":0,"name":"app","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":1.0,"sections":null},
+               {"i":1,"name":"small","version":"1.0.0","mode":"todo","target":"","features":["x"],"start":0.0,"duration":0.5,"sections":null},
+               {"i":2,"name":"big","version":"2.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":2.0,"sections":null},
+               {"i":3,"name":"leaf","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":1.0,"sections":null}"#,
+        );
+        let result = breakdown(&graph, &timings, None).unwrap();
+
+        assert_eq!(
+            report(&result, 10),
+            "excl time  incl time  crates  dependency of app v1.0.0\n    3.00s      3.00s       2  big v2.0.0\n    0.50s      0.50s       1  small v1.0.0  [x]\napp itself: 1.00s\nexcl = only through that dependency (what removing it would save); incl = also counts crates shared with others\ntimes are wall-clock sums, so treat them as a guide for where to look (no binary was built, so no sizes)\n"
+        );
     }
 
     #[test]

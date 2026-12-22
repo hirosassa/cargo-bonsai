@@ -1,5 +1,7 @@
 //! Reads the per-unit data that `cargo build --timings` embeds in its HTML report.
 
+use std::fmt;
+
 use serde::Deserialize;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -125,7 +127,35 @@ impl Unit {
     }
 }
 
+impl fmt::Display for Unit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.target.is_empty() {
+            write!(f, "{} v{}", self.name, self.version)
+        } else {
+            write!(f, "{} v{} @ {}", self.name, self.version, self.target)
+        }
+    }
+}
+
 impl Timings {
+    /// The `top` slowest units, slowest first.
+    #[must_use]
+    pub fn slowest(&self, top: usize) -> Vec<&Unit> {
+        let mut units: Vec<&Unit> = self.units.iter().collect();
+        units.sort_by(|a, b| b.duration.total_cmp(&a.duration));
+        units.truncate(top);
+        units
+    }
+
+    /// The units on the critical path, first to last.
+    #[must_use]
+    pub fn critical_units(&self) -> Vec<&Unit> {
+        self.critical_path()
+            .iter()
+            .filter_map(|i| self.units.iter().find(|u| u.index == *i))
+            .collect()
+    }
+
     /// Seconds from the start of the build until the last unit finished.
     #[must_use]
     pub fn total(&self) -> f64 {
@@ -285,5 +315,73 @@ mod tests {
         let timings = parse(&report(&unit(7, 0.0, 1.0, &[], &[], 1.0))).unwrap();
 
         assert_eq!(timings.critical_path(), vec![7]);
+    }
+
+    fn unit_json(
+        i: usize,
+        name: &str,
+        target: &str,
+        start: f64,
+        duration: f64,
+        unblocks: &str,
+    ) -> String {
+        format!(
+            r#"{{"i":{i},"name":"{name}","version":"1.0.0","mode":"todo","target":"{target}","features":[],"start":{start},"duration":{duration},"unblocked_units":[{unblocks}],"unblocked_rmeta_units":[],"sections":null}}"#
+        )
+    }
+
+    #[test]
+    fn slowest_sorts_descending_and_truncates() {
+        let timings = parse(&report(
+            &[
+                unit_json(0, "a", "", 0.0, 1.0, ""),
+                unit_json(1, "b", "", 0.0, 3.0, ""),
+                unit_json(2, "c", "", 0.0, 2.0, ""),
+            ]
+            .join(","),
+        ))
+        .unwrap();
+
+        let names: Vec<&str> = timings.slowest(2).iter().map(|u| u.name.as_str()).collect();
+
+        assert_eq!(names, ["b", "c"]);
+    }
+
+    #[test]
+    fn unit_display_has_target_only_when_present() {
+        let timings = parse(&report(
+            &[
+                unit_json(0, "lib", "", 0.0, 1.0, ""),
+                unit_json(1, "app", "app \\\"bin\\\"", 0.0, 1.0, ""),
+            ]
+            .join(","),
+        ))
+        .unwrap();
+
+        let labels: Vec<String> = timings.units.iter().map(ToString::to_string).collect();
+
+        assert_eq!(labels, ["lib v1.0.0", "app v1.0.0 @ app \"bin\""]);
+    }
+
+    #[test]
+    fn critical_units_follow_path_order() {
+        let timings = parse(&report(
+            &[
+                unit_json(0, "first", "", 0.0, 1.0, "1"),
+                unit_json(1, "second", "", 1.0, 1.0, "2"),
+                unit_json(2, "third", "", 2.0, 1.0, ""),
+                unit_json(3, "side", "", 0.0, 0.5, ""),
+            ]
+            .join(","),
+        ))
+        .unwrap();
+
+        let names: Vec<&str> = timings
+            .critical_units()
+            .iter()
+            .map(|u| u.name.as_str())
+            .collect();
+
+        assert_eq!(names, ["first", "second", "third"]);
     }
 }

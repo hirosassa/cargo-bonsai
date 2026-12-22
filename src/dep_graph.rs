@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::tree::{ParseError, split_lines};
+use crate::tree_lines::{ParseError, split_lines};
 
 /// A resolved package: crate name, version and (for non-registry sources) where it lives.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

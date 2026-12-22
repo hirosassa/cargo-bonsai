@@ -65,6 +65,15 @@ pub fn crate_of(demangled: &str) -> Option<String> {
     (!first.is_empty()).then(|| first.to_owned())
 }
 
+/// A linker-reported symbol, demangled, with the crate it belongs to (when it has a path).
+#[must_use]
+pub fn name_and_crate(symbol: &str) -> (String, Option<String>) {
+    // lld prints names already demangled; Apple's `ld` prints mangled ones.
+    let name = demangle(symbol).unwrap_or_else(|| symbol.to_owned());
+    let krate = name.contains("::").then(|| crate_of(&name)).flatten();
+    (name, krate)
+}
+
 /// Defined symbols of `binary` whose demangled name contains `query`.
 ///
 /// # Errors
@@ -363,6 +372,19 @@ mod tests {
                 count: 2,
                 examples: "  dep::marker_fn  (_Ra)\n  dep::marker_fn  (_Rb)".to_owned(),
             }
+        );
+    }
+
+    #[test]
+    fn name_and_crate_demangles_mangled_and_keeps_plain_names() {
+        assert_eq!(
+            name_and_crate("__RNvNtCslElat0oqjV8_3std5alloc8rust_oom"),
+            ("std::alloc::rust_oom".to_owned(), Some("std".to_owned()))
+        );
+        assert_eq!(name_and_crate("_main"), ("_main".to_owned(), None));
+        assert_eq!(
+            name_and_crate("tokio::runtime::spawn"),
+            ("tokio::runtime::spawn".to_owned(), Some("tokio".to_owned()))
         );
     }
 }

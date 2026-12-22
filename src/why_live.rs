@@ -10,6 +10,13 @@ pub struct Chain {
     pub reason: Option<String>,
 }
 
+/// The chain to show, and how many other chains there are.
+#[must_use]
+pub fn shortest(chains: &[Chain]) -> Option<(&Chain, usize)> {
+    let shortest = chains.iter().min_by_key(|c| c.symbols.len())?;
+    Some((shortest, chains.len().saturating_sub(1)))
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ParseError {
     #[error(
@@ -274,5 +281,28 @@ mod tests {
             ParseError::NoChain
         );
         assert_eq!(parse("").unwrap_err(), ParseError::NoChain);
+    }
+
+    #[test]
+    fn shortest_counts_the_other_chains() {
+        let chain = |symbols: &[&str]| Chain {
+            symbols: symbols.iter().map(|s| (*s).to_owned()).collect(),
+            reason: None,
+        };
+        let chains = [
+            chain(&["t", "a", "b", "_main"]),
+            chain(&["t", "_main"]),
+            chain(&["t", "x", "_main"]),
+        ];
+
+        let (picked, others) = shortest(&chains).unwrap();
+
+        assert_eq!(symbols(picked), ["t", "_main"]);
+        assert_eq!(others, 2);
+    }
+
+    #[test]
+    fn shortest_of_no_chain_is_none() {
+        assert_eq!(shortest(&[]), None);
     }
 }

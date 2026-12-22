@@ -1,45 +1,36 @@
 //! End-to-end: `cargo bonsai time` against a real, offline cargo project.
 #![expect(clippy::unwrap_used, reason = "test code")]
 
-use std::fs;
-use std::process::Command;
+pub mod support;
 
-fn project(root: &std::path::Path, dir: &str, manifest: &str, lib: &str) {
-    let base = root.join(dir);
-    fs::create_dir_all(base.join("src")).unwrap();
-    fs::write(base.join("Cargo.toml"), manifest).unwrap();
-    fs::write(base.join("src/lib.rs"), lib).unwrap();
-}
+use support::{bonsai, manifest, success_stdout, write};
 
 #[test]
 fn lists_every_compiled_crate_with_its_features_and_leaves_target_alone() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    project(
-        root,
-        "dep",
-        "[package]\nname = \"dep\"\nversion = \"0.2.0\"\nedition = \"2021\"\n\n[features]\nrt = []\n",
-        "pub fn f() {}\n",
+    write(
+        &root.join("dep/Cargo.toml"),
+        &manifest("dep", "0.2.0", "\n[features]\nrt = []\n"),
     );
-    project(
-        root,
-        "app",
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndep = { path = \"../dep\", features = [\"rt\"] }\n",
-        "pub fn g() { dep::f() }\n",
+    write(&root.join("dep/src/lib.rs"), "pub fn f() {}\n");
+    write(
+        &root.join("app/Cargo.toml"),
+        &manifest(
+            "app",
+            "0.1.0",
+            "\n[dependencies]\ndep = { path = \"../dep\", features = [\"rt\"] }\n",
+        ),
     );
+    write(&root.join("app/src/lib.rs"), "pub fn g() { dep::f() }\n");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_cargo-bonsai"))
-        .args(["bonsai", "time", "--manifest-path"])
+    let out = bonsai()
+        .args(["time", "--manifest-path"])
         .arg(root.join("app/Cargo.toml"))
         .output()
         .unwrap();
 
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let stdout = success_stdout(&out);
     assert!(stdout.contains("dep v0.2.0  [rt]"), "{stdout}");
     assert!(stdout.contains("app v0.1.0"), "{stdout}");
     assert!(stdout.contains("build took"), "{stdout}");
@@ -53,15 +44,11 @@ fn lists_every_compiled_crate_with_its_features_and_leaves_target_alone() {
 fn a_failing_build_reports_cargos_error() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    project(
-        root,
-        "app",
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        "this is not rust\n",
-    );
+    write(&root.join("app/Cargo.toml"), &manifest("app", "0.1.0", ""));
+    write(&root.join("app/src/lib.rs"), "this is not rust\n");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_cargo-bonsai"))
-        .args(["bonsai", "time", "--manifest-path"])
+    let out = bonsai()
+        .args(["time", "--manifest-path"])
         .arg(root.join("app/Cargo.toml"))
         .output()
         .unwrap();
@@ -74,36 +61,22 @@ fn a_failing_build_reports_cargos_error() {
 fn package_and_release_flags_reach_cargo_build() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let manifest = |name: &str| {
-        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
-    };
-    project(root, "a", &manifest("only_a"), "pub fn f() {}\n");
-    project(root, "b", &manifest("only_b"), "pub fn f() {}\n");
-    fs::write(
-        root.join("Cargo.toml"),
+    write(&root.join("a/Cargo.toml"), &manifest("only_a", "0.1.0", ""));
+    write(&root.join("a/src/lib.rs"), "pub fn f() {}\n");
+    write(&root.join("b/Cargo.toml"), &manifest("only_b", "0.1.0", ""));
+    write(&root.join("b/src/lib.rs"), "pub fn f() {}\n");
+    write(
+        &root.join("Cargo.toml"),
         "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
-    )
-    .unwrap();
+    );
 
-    let out = Command::new(env!("CARGO_BIN_EXE_cargo-bonsai"))
-        .args([
-            "bonsai",
-            "time",
-            "-p",
-            "only_a",
-            "--release",
-            "--manifest-path",
-        ])
+    let out = bonsai()
+        .args(["time", "-p", "only_a", "--release", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .output()
         .unwrap();
 
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let stdout = success_stdout(&out);
     assert!(stdout.contains("only_a v0.1.0"), "{stdout}");
     assert!(!stdout.contains("only_b"), "{stdout}");
 }
@@ -112,26 +85,39 @@ fn package_and_release_flags_reach_cargo_build() {
 fn json_output_has_units_and_the_critical_path() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    project(
-        root,
-        "app",
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        "pub fn g() {}\n",
-    );
+    write(&root.join("app/Cargo.toml"), &manifest("app", "0.1.0", ""));
+    write(&root.join("app/src/lib.rs"), "pub fn g() {}\n");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_cargo-bonsai"))
-        .args(["bonsai", "time", "--json", "--manifest-path"])
+    let out = bonsai()
+        .args(["time", "--json", "--manifest-path"])
         .arg(root.join("app/Cargo.toml"))
         .output()
         .unwrap();
 
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&success_stdout(&out)).unwrap();
     assert_eq!(json.pointer("/units/0/name").unwrap(), "app");
     assert!(json.pointer("/units/0/seconds").unwrap().as_f64().unwrap() > 0.0);
     assert_eq!(json.pointer("/critical_path/0").unwrap(), "app v0.1.0");
+}
+
+#[test]
+fn a_failing_cargo_run_is_printed_as_one_error_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("nope/Cargo.toml");
+
+    let out = bonsai()
+        .args(["time", "--manifest-path"])
+        .arg(&missing)
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("error: `cargo build` failed: "),
+        "{stderr}"
+    );
+    assert!(stderr.contains("does not exist"), "{stderr}");
+    assert!(stderr.ends_with('\n') && !stderr.trim_end().contains("\nerror: "));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
 }

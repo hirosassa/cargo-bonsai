@@ -3,37 +3,27 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
+
+pub mod support;
+
+use support::{bonsai, manifest, success_stdout, write};
 
 fn krate(root: &Path, dir: &str, manifest_tail: &str, lib: &str) {
-    let base = root.join(dir);
-    fs::create_dir_all(base.join("src")).unwrap();
-    fs::write(
-        base.join("Cargo.toml"),
-        format!(
-            "[package]\nname = \"{dir}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{manifest_tail}"
-        ),
-    )
-    .unwrap();
-    fs::write(base.join("src/lib.rs"), lib).unwrap();
+    write(
+        &root.join(dir).join("Cargo.toml"),
+        &manifest(dir, "0.1.0", manifest_tail),
+    );
+    write(&root.join(dir).join("src/lib.rs"), lib);
 }
 
-fn report(manifest: &Path, extra: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cargo-bonsai"))
-        .args(["bonsai", "report", "--offline", "--manifest-path"])
-        .arg(manifest)
+fn report(manifest_path: &Path, extra: &[&str]) -> Output {
+    bonsai()
+        .args(["report", "--offline", "--manifest-path"])
+        .arg(manifest_path)
         .args(extra)
         .output()
         .unwrap()
-}
-
-fn stdout(out: &Output) -> String {
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout.clone()).unwrap()
 }
 
 /// `app` has `dep` and `other` (both using `leaf`), a proc-macro and a build dependency.
@@ -62,15 +52,12 @@ fn workspace_like(with_bin: bool) -> tempfile::TempDir {
         "",
     );
     let app = root.join("app");
-    fs::remove_file(app.join("src/lib.rs")).unwrap();
     if with_bin {
-        fs::write(
-            app.join("src/main.rs"),
+        fs::remove_file(app.join("src/lib.rs")).unwrap();
+        write(
+            &app.join("src/main.rs"),
             "fn main() { dep::f(); other::g(); }\n",
-        )
-        .unwrap();
-    } else {
-        fs::write(app.join("src/lib.rs"), "").unwrap();
+        );
     }
     dir
 }
@@ -79,7 +66,7 @@ fn workspace_like(with_bin: bool) -> tempfile::TempDir {
 fn lists_every_direct_dependency_with_sizes_for_a_binary() {
     let dir = workspace_like(true);
 
-    let text = stdout(&report(&dir.path().join("app/Cargo.toml"), &[]));
+    let text = success_stdout(&report(&dir.path().join("app/Cargo.toml"), &[]));
 
     for name in ["dep v0.1.0", "other v0.1.0", "macros v0.1.0", "bdep v0.1.0"] {
         assert!(text.contains(name), "{name} missing:\n{text}");
@@ -93,7 +80,7 @@ fn lists_every_direct_dependency_with_sizes_for_a_binary() {
 fn a_library_only_project_has_no_size_columns() {
     let dir = workspace_like(false);
 
-    let text = stdout(&report(&dir.path().join("app/Cargo.toml"), &[]));
+    let text = success_stdout(&report(&dir.path().join("app/Cargo.toml"), &[]));
 
     assert!(text.contains("dep v0.1.0"), "{text}");
     assert!(!text.contains("excl size"), "{text}");
@@ -103,7 +90,7 @@ fn a_library_only_project_has_no_size_columns() {
 fn top_limits_the_rows() {
     let dir = workspace_like(true);
 
-    let text = stdout(&report(&dir.path().join("app/Cargo.toml"), &["--top", "1"]));
+    let text = success_stdout(&report(&dir.path().join("app/Cargo.toml"), &["--top", "1"]));
 
     let rows = text.lines().filter(|l| l.contains(" v0.1.0")).count();
     // One dependency row plus the header (`dependency of app v0.1.0`).
@@ -114,7 +101,7 @@ fn top_limits_the_rows() {
 fn json_output_has_one_entry_per_dependency_with_sizes_for_a_binary() {
     let dir = workspace_like(true);
 
-    let text = stdout(&report(&dir.path().join("app/Cargo.toml"), &["--json"]));
+    let text = success_stdout(&report(&dir.path().join("app/Cargo.toml"), &["--json"]));
 
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(json.pointer("/sized").unwrap(), true);
@@ -147,7 +134,7 @@ fn json_output_has_one_entry_per_dependency_with_sizes_for_a_binary() {
 fn json_output_of_a_library_has_null_sizes() {
     let dir = workspace_like(false);
 
-    let text = stdout(&report(&dir.path().join("app/Cargo.toml"), &["--json"]));
+    let text = success_stdout(&report(&dir.path().join("app/Cargo.toml"), &["--json"]));
 
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(json.pointer("/sized").unwrap(), false);
@@ -162,12 +149,11 @@ fn json_output_of_a_library_has_null_sizes() {
 fn several_binaries_need_bin_and_then_report_works() {
     let dir = workspace_like(true);
     let app = dir.path().join("app");
-    fs::create_dir_all(app.join("src/bin")).unwrap();
-    fs::write(app.join("src/bin/second.rs"), "fn main() {}\n").unwrap();
-    let manifest = app.join("Cargo.toml");
+    write(&app.join("src/bin/second.rs"), "fn main() {}\n");
+    let manifest_path = app.join("Cargo.toml");
 
-    let without = report(&manifest, &[]);
-    let with = report(&manifest, &["--bin", "app"]);
+    let without = report(&manifest_path, &[]);
+    let with = report(&manifest_path, &["--bin", "app"]);
 
     assert!(!without.status.success());
     assert!(
@@ -175,23 +161,25 @@ fn several_binaries_need_bin_and_then_report_works() {
         "{}",
         String::from_utf8_lossy(&without.stderr)
     );
-    assert!(stdout(&with).contains("excl size"));
+    assert!(success_stdout(&with).contains("excl size"));
 }
 
 #[test]
 fn a_workspace_without_a_package_selection_fails_before_building() {
     let dir = workspace_like(true);
-    fs::write(
-        dir.path().join("Cargo.toml"),
+    write(
+        &dir.path().join("Cargo.toml"),
         "[workspace]\nmembers = [\"app\", \"dep\"]\nresolver = \"2\"\n",
-    )
-    .unwrap();
+    );
 
     let out = report(&dir.path().join("Cargo.toml"), &[]);
 
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("choose one with -p"), "{stderr}");
+    assert_eq!(
+        stderr,
+        "error: several packages were examined (app, bdep, dep, leaf, macros, other); choose one with -p\n"
+    );
     assert!(
         !dir.path().join("target").exists(),
         "no build should have started"

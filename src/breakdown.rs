@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cost::{self, Cost, CostError, DependencyCost};
 use crate::dep_graph::{DepGraph, Package};
-use crate::timings::{Timings, Unit};
+use crate::timings::Timings;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
@@ -40,6 +40,22 @@ pub struct Breakdown {
     pub ambiguous_crates: Vec<String>,
 }
 
+impl Breakdown {
+    /// The `top` dependencies with the largest exclusive build time, largest first.
+    #[must_use]
+    pub fn costliest(&self, top: usize) -> Vec<&Row> {
+        let mut rows: Vec<&Row> = self.rows.iter().collect();
+        rows.sort_by(|a, b| {
+            b.cost
+                .exclusive
+                .seconds
+                .total_cmp(&a.cost.exclusive.seconds)
+        });
+        rows.truncate(top);
+        rows
+    }
+}
+
 /// The single package a report is about.
 ///
 /// # Errors
@@ -58,8 +74,28 @@ pub fn single_root(graph: &DepGraph) -> Result<&Package, Error> {
     }
 }
 
-fn is_this_unit(unit: &Unit, package: &Package) -> bool {
-    unit.name == package.name && unit.version == package.version
+/// What the timing report says about one package, summed over all its units.
+#[derive(Debug, Default, PartialEq)]
+struct PackageUnits<'a> {
+    seconds: f64,
+    features: BTreeSet<&'a str>,
+}
+
+/// Totals every package's units in one pass, so a cost lookup does not rescan them all.
+fn units_by_package(timings: &Timings) -> BTreeMap<(&str, &str), PackageUnits<'_>> {
+    let mut by_package: BTreeMap<(&str, &str), PackageUnits<'_>> = BTreeMap::new();
+    for unit in &timings.units {
+        let entry = by_package
+            .entry((unit.name.as_str(), unit.version.as_str()))
+            .or_default();
+        // Summing from `0.0` in unit order keeps the result bit-identical to a fold per
+        // package; `Iterator::sum` would start from -0.0, which prints as `-0.00`.
+        entry.seconds += unit.duration;
+        entry
+            .features
+            .extend(unit.features.iter().map(String::as_str));
+    }
+    by_package
 }
 
 /// `sizes` is per crate with `_` in names (see `symbols::sizes_by_crate`); `None` when
@@ -94,29 +130,23 @@ pub fn breakdown(
             .unwrap_or(0)
     };
 
+    let units = units_by_package(timings);
     let cost_of = |package: &Package| Cost {
-        seconds: timings
-            .units
-            .iter()
-            .filter(|u| is_this_unit(u, package))
-            // `Iterator::sum` starts from -0.0, which prints as `-0.00`.
-            .fold(0.0, |total, u| total + u.duration),
+        seconds: units
+            .get(&(package.name.as_str(), package.version.as_str()))
+            .map_or(0.0, |u| u.seconds),
         bytes: size_of(&package.name),
     };
 
     let rows = cost::attribute(graph, root, cost_of)?
         .into_iter()
         .map(|cost| {
-            let features: BTreeSet<&String> = timings
-                .units
-                .iter()
-                .filter(|u| is_this_unit(u, &cost.package))
-                .flat_map(|u| &u.features)
-                .collect();
-            Row {
-                features: features.into_iter().cloned().collect(),
-                cost,
-            }
+            let features = units
+                .get(&(cost.package.name.as_str(), cost.package.version.as_str()))
+                .map_or_else(Vec::new, |u| {
+                    u.features.iter().map(|f| (*f).to_owned()).collect()
+                });
+            Row { cost, features }
         })
         .collect();
 
@@ -149,7 +179,7 @@ pub fn breakdown(
 mod tests {
     use super::*;
     use crate::dep_graph::parse;
-    use crate::timings;
+    use crate::test_support;
 
     fn unit(i: usize, name: &str, features: &str, duration: f64) -> String {
         format!(
@@ -158,7 +188,7 @@ mod tests {
     }
 
     fn timings_of(units: &[String]) -> Timings {
-        timings::parse(&format!("const UNIT_DATA = [{}];\n", units.join(","))).unwrap()
+        test_support::timings_of(&units.join(","))
     }
 
     #[test]
@@ -200,6 +230,33 @@ mod tests {
         assert!((row.cost.inclusive.seconds - 2.0).abs() < f64::EPSILON);
         assert!(!result.sized);
         assert_eq!(row.cost.inclusive.bytes, 0);
+    }
+
+    #[test]
+    fn a_package_without_units_costs_positive_zero() {
+        let graph = parse("0app v1.0.0\n1dep v1.0.0\n").unwrap();
+
+        let result = breakdown(&graph, &timings_of(&[]), None).unwrap();
+
+        let row = result.rows.first().unwrap();
+        assert_eq!(row.cost.exclusive.seconds.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(result.root_cost.seconds.to_bits(), 0.0_f64.to_bits());
+    }
+
+    #[test]
+    fn features_are_unioned_across_units_and_sorted() {
+        let graph = parse("0app v1.0.0\n1dep v1.0.0\n").unwrap();
+        let timings = timings_of(&[
+            unit(0, "dep", r#""rt","net""#, 1.0),
+            unit(1, "dep", r#""alloc","net""#, 1.0),
+        ]);
+
+        let result = breakdown(&graph, &timings, None).unwrap();
+
+        assert_eq!(
+            result.rows.first().unwrap().features,
+            ["alloc", "net", "rt"]
+        );
     }
 
     #[test]
@@ -248,5 +305,25 @@ mod tests {
         let result = breakdown(&graph, &timings_of(&[]), Some(&sizes)).unwrap();
 
         assert_eq!(result.unattributed_bytes, 305);
+    }
+
+    #[test]
+    fn costliest_orders_by_exclusive_seconds() {
+        let graph = parse("0app v1.0.0\n1small v1.0.0\n1big v1.0.0\n1mid v1.0.0\n").unwrap();
+        let timings = timings_of(&[
+            unit(0, "app", "", 1.0),
+            unit(1, "small", "", 0.5),
+            unit(2, "big", "", 3.0),
+            unit(3, "mid", "", 2.0),
+        ]);
+        let result = breakdown(&graph, &timings, None).unwrap();
+
+        let names: Vec<&str> = result
+            .costliest(2)
+            .iter()
+            .map(|r| r.cost.package.name.as_str())
+            .collect();
+
+        assert_eq!(names, ["big", "mid"]);
     }
 }
