@@ -49,6 +49,9 @@ enum Command {
         /// How many of the slowest crates to list
         #[arg(long, default_value_t = 20)]
         top: usize,
+        /// Also split each crate's time into compiler phases (frontend, codegen, ...)
+        #[arg(long)]
+        sections: bool,
         #[command(flatten)]
         options: TimeOptions,
     },
@@ -93,7 +96,7 @@ enum SizeBy {
 /// What a command produced, before it is rendered as text or JSON.
 enum Outcome {
     Features(tree::Chain),
-    Time(timings::Timings, usize),
+    Time(timings::Timings, usize, bool),
     Report(breakdown::Breakdown, Detail, usize),
     Why(Vec<why_live::Chain>),
 }
@@ -109,9 +112,13 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             let graph = tree::parse(&text)?;
             Ok(Outcome::Features(tree::explain(&graph, &krate, &feature)?))
         }
-        Command::Time { top, options } => {
+        Command::Time {
+            top,
+            sections,
+            options,
+        } => {
             let html = cargo_build::run(&options)?;
-            Ok(Outcome::Time(timings::parse(&html)?, top))
+            Ok(Outcome::Time(timings::parse(&html)?, top, sections))
         }
         Command::Report {
             top,
@@ -159,8 +166,10 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
     match (outcome, as_json) {
         (Outcome::Features(chain), false) => Ok(text::features(chain)),
         (Outcome::Features(chain), true) => json::features(chain),
-        (Outcome::Time(timings, top), false) => Ok(text::time(timings, *top)),
-        (Outcome::Time(timings, top), true) => json::time(timings, *top),
+        (Outcome::Time(timings, top, false), false) => Ok(text::time(timings, *top)),
+        (Outcome::Time(timings, top, true), false) => Ok(text::time_with_sections(timings, *top)),
+        (Outcome::Time(timings, top, false), true) => json::time(timings, *top),
+        (Outcome::Time(timings, top, true), true) => json::time_with_sections(timings, *top),
         (Outcome::Report(result, detail, top), false) => {
             Ok(text::report_with(result, *top, detail))
         }

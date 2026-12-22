@@ -21,8 +21,17 @@ pub struct Unit {
     pub duration: f64,
     /// Seconds spent in the compiler front end (parsing, type checking), when reported.
     pub frontend: Option<f64>,
+    /// Compiler phases (e.g. `frontend`, `codegen`) in the order cargo reports them; empty
+    /// for units that report none. Names come from cargo, so they are not interpreted here.
+    pub sections: Vec<Section>,
     unblocks: Vec<usize>,
     unblocks_metadata: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Section {
+    pub name: String,
+    pub seconds: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -78,6 +87,15 @@ impl From<RawUnit> for Unit {
     fn from(raw: RawUnit) -> Self {
         Self {
             frontend: raw.section_len("frontend"),
+            sections: raw
+                .sections
+                .iter()
+                .flatten()
+                .map(|(name, s)| Section {
+                    name: name.clone(),
+                    seconds: s.end - s.start,
+                })
+                .collect(),
             target: raw.target.trim().to_owned(),
             index: raw.i,
             name: raw.name,
@@ -246,6 +264,38 @@ mod tests {
         let timings = parse(&html).unwrap();
 
         assert!(timings.units.first().unwrap().frontend.is_none());
+    }
+
+    #[test]
+    fn sections_keep_their_names_order_and_lengths() {
+        let html = report(
+            r#"{"i":0,"name":"a","version":"0.1.0","mode":"todo","target":"","features":[],
+                "start":0.0,"duration":2.0,"unblocked_units":[],"unblocked_rmeta_units":[],
+                "sections":[["frontend",{"start":0.0,"end":1.5}],["codegen",{"start":1.5,"end":2.0}]]}"#,
+        );
+
+        let unit = parse(&html).unwrap().units.remove(0);
+
+        let names: Vec<&str> = unit.sections.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["frontend", "codegen"]);
+        assert_eq!(
+            unit.sections.get(1).unwrap().seconds.to_bits(),
+            0.5_f64.to_bits()
+        );
+    }
+
+    #[test]
+    fn null_or_absent_sections_give_an_empty_breakdown() {
+        let html = report(
+            r#"{"i":0,"name":"libc","version":"0.2.0","mode":"todo","target":"","features":[],
+                "start":0.0,"duration":0.1,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null},
+               {"i":1,"name":"b","version":"0.1.0","mode":"todo","target":"","features":[],
+                "start":0.0,"duration":0.1,"unblocked_units":[],"unblocked_rmeta_units":[]}"#,
+        );
+
+        let timings = parse(&html).unwrap();
+
+        assert!(timings.units.iter().all(|u| u.sections.is_empty()));
     }
 
     #[test]

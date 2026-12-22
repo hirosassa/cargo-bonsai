@@ -124,3 +124,43 @@ fn a_failing_cargo_run_is_printed_as_one_error_line() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "");
 }
+
+#[test]
+fn sections_break_a_single_crate_down_into_frontend_and_codegen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(&root.join("app/Cargo.toml"), &manifest("app", "0.1.0", ""));
+    write(&root.join("app/src/lib.rs"), "pub fn g() {}\n");
+    let manifest_path = root.join("app/Cargo.toml");
+
+    let text = bonsai()
+        .args(["time", "--sections", "--manifest-path"])
+        .arg(&manifest_path)
+        .output()
+        .unwrap();
+    let json = bonsai()
+        .args(["time", "--sections", "--json", "--manifest-path"])
+        .arg(&manifest_path)
+        .output()
+        .unwrap();
+
+    // Cargo's section names are an implementation detail: this fails if they change.
+    let stdout = success_stdout(&text);
+    assert!(
+        stdout.contains("frontend ") && stdout.contains("codegen "),
+        "{stdout}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&success_stdout(&json)).unwrap();
+    let names: Vec<&str> = json
+        .pointer("/units/0/sections")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"frontend") && names.contains(&"codegen"),
+        "{names:?}"
+    );
+}

@@ -28,7 +28,7 @@ pub fn features(chain: &Chain) -> String {
     lines.concat()
 }
 
-fn render_unit(unit: &Unit, critical: &[&Unit]) -> String {
+fn render_unit(unit: &Unit, critical: &[&Unit], sections: bool) -> String {
     let marker = if critical.iter().any(|c| c.index == unit.index) {
         '*'
     } else {
@@ -39,18 +39,41 @@ fn render_unit(unit: &Unit, critical: &[&Unit]) -> String {
     } else {
         format!("  [{}]", unit.features.join(","))
     };
-    format!("{marker} {:>6.2}s  {unit}{features}\n", unit.duration)
+    let breakdown = if sections && !unit.sections.is_empty() {
+        let parts: Vec<String> = unit
+            .sections
+            .iter()
+            .map(|s| format!("{} {:.2}s", s.name, s.seconds))
+            .collect();
+        format!("        {}\n", parts.join("  "))
+    } else {
+        String::new()
+    };
+    format!(
+        "{marker} {:>6.2}s  {unit}{features}\n{breakdown}",
+        unit.duration
+    )
 }
 
 /// Renders the slowest units of a build, marking those on the critical path with `*`,
 /// followed by the critical path itself.
 #[must_use]
 pub fn time(timings: &Timings, top: usize) -> String {
+    render_time(timings, top, false)
+}
+
+/// Like [`time`], with each unit's compiler phases (frontend, codegen, ...) listed under it.
+#[must_use]
+pub fn time_with_sections(timings: &Timings, top: usize) -> String {
+    render_time(timings, top, true)
+}
+
+fn render_time(timings: &Timings, top: usize, sections: bool) -> String {
     let critical = timings.critical_units();
     let rows: Vec<String> = timings
         .slowest(top)
         .into_iter()
-        .map(|u| render_unit(u, &critical))
+        .map(|u| render_unit(u, &critical, sections))
         .collect();
     let path: Vec<String> = critical.iter().map(ToString::to_string).collect();
     format!(
@@ -274,6 +297,26 @@ mod tests {
         assert_eq!(lines.get(1).copied(), Some("*   0.50s  fast v1.0.0"));
         assert!(!text.contains("gen v0.1.0"));
         assert!(text.contains("build took 3.50s"));
+    }
+
+    const SECTIONED: &str = r#"{"i":0,"name":"solo","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":2.0,"unblocked_units":[],"sections":[["frontend",{"start":0.0,"end":1.5}],["codegen",{"start":1.5,"end":2.0}]]},
+               {"i":1,"name":"libc","version":"0.2.0","mode":"todo","target":"","features":[],"start":0.0,"duration":1.0,"unblocked_units":[],"sections":null}"#;
+
+    #[test]
+    fn sections_are_listed_under_their_unit_only_when_asked() {
+        let timings = timings_of(SECTIONED);
+
+        let with = time_with_sections(&timings, 10);
+
+        assert!(
+            with.contains("*   2.00s  solo v1.0.0\n        frontend 1.50s  codegen 0.50s\n"),
+            "{with}"
+        );
+        assert!(
+            with.contains("    1.00s  libc v0.2.0\n\nbuild took"),
+            "{with}"
+        );
+        assert!(!time(&timings, 10).contains("frontend"));
     }
 
     #[test]
