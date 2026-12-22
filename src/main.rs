@@ -7,13 +7,14 @@ use cargo_bonsai::cargo_build::{self, TimeOptions};
 use cargo_bonsai::cargo_tree::{self, TreeOptions};
 use cargo_bonsai::cargo_why::{self, WhyOptions};
 use cargo_bonsai::dep_graph;
+use cargo_bonsai::detail::Detail;
 use cargo_bonsai::json;
 use cargo_bonsai::symbols;
 use cargo_bonsai::text;
 use cargo_bonsai::timings;
 use cargo_bonsai::tree;
 use cargo_bonsai::why_live;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Invoked as `cargo bonsai ...`; cargo passes `bonsai` as the first argument.
 #[derive(Parser)]
@@ -59,6 +60,15 @@ enum Command {
         /// Binary to size when the selected packages build several
         #[arg(long)]
         bin: Option<String>,
+        /// Also break the binary size down by module instead of by crate only
+        #[arg(long, value_enum, default_value_t = SizeBy::Crate)]
+        by: SizeBy,
+        /// Path segments that make up a module with `--by module` (e.g. 2 = `core::fmt`)
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
+        depth: u8,
+        /// Also list generic functions instantiated several times, by total size
+        #[arg(long)]
+        duplicates: bool,
         #[command(flatten)]
         options: TimeOptions,
     },
@@ -71,11 +81,20 @@ enum Command {
     },
 }
 
+/// What `report` sizes the binary by.
+#[derive(Clone, Copy, ValueEnum)]
+enum SizeBy {
+    /// One row per direct dependency (the default)
+    Crate,
+    /// Also list the biggest modules, e.g. `core::fmt`; useful with few or no dependencies
+    Module,
+}
+
 /// What a command produced, before it is rendered as text or JSON.
 enum Outcome {
     Features(tree::Chain),
     Time(timings::Timings, usize),
-    Report(breakdown::Breakdown, usize),
+    Report(breakdown::Breakdown, Detail, usize),
     Why(Vec<why_live::Chain>),
 }
 
@@ -94,7 +113,14 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             let html = cargo_build::run(&options)?;
             Ok(Outcome::Time(timings::parse(&html)?, top))
         }
-        Command::Report { top, bin, options } => {
+        Command::Report {
+            top,
+            bin,
+            by,
+            depth,
+            duplicates,
+            options,
+        } => {
             // Cheap checks first: a workspace without `-p` should fail before a full build.
             let graph = dep_graph::parse(&cargo_tree::run_forward(&options.build, false)?)?;
             breakdown::single_root(&graph)?;
@@ -105,8 +131,17 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
                 .as_deref()
                 .map(symbols::sizes_by_crate)
                 .transpose()?;
+            let module_depth = matches!(by, SizeBy::Module).then_some(usize::from(depth));
+            let detail = match built.binary.as_deref() {
+                Some(binary) => Detail::of(binary, module_depth, duplicates)?,
+                None if module_depth.is_some() || duplicates => {
+                    return Err("`--by module` and `--duplicates` need a binary to size, but this package builds none".into());
+                }
+                None => Detail::default(),
+            };
             Ok(Outcome::Report(
                 breakdown(&graph, &timings, sizes.as_ref())?,
+                detail,
                 top,
             ))
         }
@@ -126,8 +161,10 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
         (Outcome::Features(chain), true) => json::features(chain),
         (Outcome::Time(timings, top), false) => Ok(text::time(timings, *top)),
         (Outcome::Time(timings, top), true) => json::time(timings, *top),
-        (Outcome::Report(result, top), false) => Ok(text::report(result, *top)),
-        (Outcome::Report(result, top), true) => json::report(result, *top),
+        (Outcome::Report(result, detail, top), false) => {
+            Ok(text::report_with(result, *top, detail))
+        }
+        (Outcome::Report(result, detail, top), true) => json::report_with(result, *top, detail),
         (Outcome::Why(chains), false) => Ok(text::why(chains)),
         (Outcome::Why(chains), true) => json::why(chains),
     }

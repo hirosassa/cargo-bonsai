@@ -2,6 +2,7 @@
 
 use crate::breakdown::{Breakdown, Row};
 use crate::cost::Cost;
+use crate::detail::Detail;
 use crate::symbols;
 use crate::timings::{Timings, Unit};
 use crate::tree::Chain;
@@ -205,6 +206,48 @@ pub fn report(breakdown: &Breakdown, top: usize) -> String {
         breakdown.root.name,
         breakdown.root_cost.seconds,
     )
+}
+
+/// [`report`] followed by the module and duplicate views that were asked for.
+#[must_use]
+pub fn report_with(breakdown: &Breakdown, top: usize, detail: &Detail) -> String {
+    let mut sections = vec![report(breakdown, top)];
+    if let Some(modules) = &detail.modules {
+        let rows = modules
+            .rows
+            .iter()
+            .take(top)
+            .map(|(module, bytes)| format!("{:>10}  {module}\n", format_bytes(*bytes)))
+            .collect::<Vec<_>>()
+            .concat();
+        sections.push(format!(
+            "size by module ({} path segments, largest first; core/alloc/compiler_builtins are listed on their own)\n{rows}",
+            modules.depth
+        ));
+    }
+    if let Some(found) = &detail.duplicates {
+        let rows = if found.is_empty() {
+            "none found\n".to_owned()
+        } else {
+            found
+                .iter()
+                .take(top)
+                .map(|d| {
+                    format!(
+                        "{:>10}  {:>5}x  {}\n",
+                        format_bytes(d.bytes),
+                        d.instances,
+                        d.function
+                    )
+                })
+                .collect::<Vec<_>>()
+                .concat()
+        };
+        sections.push(format!(
+            "generic functions instantiated more than once (total size over all copies)\n{rows}"
+        ));
+    }
+    sections.join("\n")
 }
 
 #[cfg(test)]
@@ -436,5 +479,46 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(1536), "1.5 KiB");
         assert_eq!(format_bytes(3 * 1024 * 1024 + 512 * 1024), "3.5 MiB");
+    }
+
+    #[test]
+    fn report_with_appends_module_and_duplicate_sections_after_the_unchanged_report() {
+        use crate::breakdown::breakdown;
+        use crate::dep_graph::parse;
+        use crate::detail::ModuleSizes;
+        use crate::symbols::Duplicate;
+        use std::collections::BTreeMap;
+
+        let graph = parse("0app v1.0.0\n").unwrap();
+        let timings = timings_of(
+            r#"{"i":0,"name":"app","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":1.0,"sections":null}"#,
+        );
+        let result = breakdown(&graph, &timings, Some(&BTreeMap::new())).unwrap();
+        let detail = Detail {
+            modules: Some(ModuleSizes {
+                depth: 2,
+                rows: vec![
+                    ("core::fmt".to_owned(), 2048),
+                    ("app::run".to_owned(), 1024),
+                ],
+            }),
+            duplicates: Some(vec![Duplicate {
+                function: "core::ptr::drop_glue".to_owned(),
+                instances: 3,
+                bytes: 4096,
+            }]),
+        };
+
+        let plain = report(&result, 1);
+        let text = report_with(&result, 1, &detail);
+
+        assert_eq!(report_with(&result, 1, &Detail::default()), plain);
+        assert!(text.starts_with(&plain), "{text}");
+        assert!(text.contains("   2.0 KiB  core::fmt\n"), "{text}");
+        assert!(!text.contains("app::run"), "top applies: {text}");
+        assert!(
+            text.contains("   4.0 KiB      3x  core::ptr::drop_glue\n"),
+            "{text}"
+        );
     }
 }
