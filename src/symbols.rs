@@ -95,12 +95,22 @@ pub fn find(binary: &[u8], query: &str) -> Result<Vec<Symbol>, Error> {
     Ok(found.into_iter().collect())
 }
 
-/// Every defined symbol of `binary` with its size in bytes, as `(mangled name, size)`.
+/// A defined symbol with the bytes it covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Extent {
+    pub name: String,
+    pub address: u64,
+    pub size: u64,
+    /// In a `.debug_*` section: not part of the program, only of what describes it.
+    pub in_debug_section: bool,
+}
+
+/// Every defined symbol of `binary` with its address and size in bytes.
 ///
 /// Mach-O symbols carry no size, so a symbol without one extends to the next symbol in its
 /// section (or the section's end). This is a heuristic, like `cargo-bloat`: inlined code is
 /// charged to the symbol it was inlined into.
-fn symbol_sizes(binary: &[u8]) -> Result<Vec<(String, u64)>, Error> {
+pub(crate) fn symbol_extents(binary: &[u8]) -> Result<Vec<Extent>, Error> {
     let file = object::File::parse(binary)?;
     // (section, address) -> (declared size, name); aliases at one address count once.
     let mut by_address = BTreeMap::new();
@@ -132,9 +142,25 @@ fn symbol_sizes(binary: &[u8]) -> Result<Vec<(String, u64)>, Error> {
                 .and_then(|end| end.checked_sub(address))
                 .ok_or(Error::Layout)?
         };
-        sized.push((name, size));
+        // rustc marks its gdb-script section as loadable, so the kind alone does not say.
+        let debug_section = file.section_by_index(object::SectionIndex(section))?;
+        let in_debug_section = debug_section.kind() == object::SectionKind::Debug
+            || debug_section.name()?.contains("debug_");
+        sized.push(Extent {
+            name,
+            address,
+            size,
+            in_debug_section,
+        });
     }
     Ok(sized)
+}
+
+fn symbol_sizes(binary: &[u8]) -> Result<Vec<(String, u64)>, Error> {
+    Ok(symbol_extents(binary)?
+        .into_iter()
+        .map(|e| (e.name, e.size))
+        .collect())
 }
 
 fn add(sizes: &mut BTreeMap<String, u64>, key: String, size: u64) -> Result<(), Error> {

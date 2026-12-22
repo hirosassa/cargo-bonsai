@@ -176,6 +176,33 @@ the functions with several monomorphized copies, by total size. When a row such 
 `core::fmt` stands out, `cargo bonsai why core::fmt::write` shows which of your functions
 keeps it in the binary.
 
+Want to know which of *your* files is heavy, including code from `include!`, macros and your
+own file splits? Size by source file:
+
+```sh
+cargo bonsai report --release --by file               # every file, largest first
+cargo bonsai report --release --by file --depth 2     # fold deep paths into directories
+```
+
+This rebuilds with line tables (`debug = "line-tables-only"`; on macOS also a `.dSYM`) and
+resolves each symbol's address through DWARF. Rust code is generated as before, so crate
+sizes match the plain report (the C `main` shim grows by a few bytes under debug info); your
+own `target/` is not touched. How bytes are attributed:
+
+- A symbol's whole size goes to the file of its entry address. There is no per-line split.
+- **Inlined code counts for the function it was inlined into**, not for the file it was
+  written in: an `#[inline(always)]` helper in `util.rs` called from `main.rs` adds to
+  `main.rs`, and `core/iter/range.rs` does not collect what your loops pull in.
+- `include!`d code counts for the included file; `macro_rules!` expansions for the file that
+  defines the macro.
+- Paths are relative to the workspace. Standard library code is `library/core/src/...`,
+  registry dependencies `<crate>-<version>/src/...`, build-script output
+  `<package>/OUT_DIR/...`. Path dependencies outside the workspace keep their full path.
+- Symbols the line tables do not cover (statics, strings, C code, stubs) are one
+  `(no line info)` row, and files beyond `--top` are one `(N more files)` row, so the rows
+  add up to the symbol bytes. If the binary has no line information at all (for example a
+  `[profile]` override removes it), the command fails instead of printing an empty table.
+
 `--json` works with every command. The schema is separate from the internal types and
 pinned by tests. Durations are seconds rounded to milliseconds; sizes are byte counts,
 `null` when there is no binary to size:
@@ -195,6 +222,9 @@ cargo bonsai --json report --release | jq '.dependencies[0]'
 - Times are wall-clock sums over units that run in parallel: a guide to where to look,
   not a promise of how much faster a build will get.
 - A debug build is the default. Pass `--release` when the sizes matter.
+- `--by file` reads line tables from the ELF on Linux and from a `.dSYM` on macOS; other
+  platforms are not supported. Data (statics, strings) has no line entry, so it is listed
+  under `(no line info)`.
 - `why` supports macOS and Linux only. Linux needs a rustup toolchain that ships
   `rust-lld`.
 - The feature lists in `time` and `report` come from `cargo build --timings`, which only

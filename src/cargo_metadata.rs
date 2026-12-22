@@ -78,11 +78,8 @@ pub fn parse(json: &str, package: Option<&str>) -> Result<OwnFeatures, Error> {
     })
 }
 
-/// The features of the package `build` selects.
-///
-/// # Errors
-/// Fails when cargo cannot be run, or the package cannot be chosen.
-pub fn own_features(build: &BuildSelection) -> Result<OwnFeatures, Error> {
+/// `cargo metadata --no-deps` output for the workspace `build` selects.
+fn metadata_json(build: &BuildSelection) -> Result<String, CargoError> {
     let mut cmd = cargo();
     cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
     if let Some(path) = &build.manifest_path {
@@ -94,10 +91,39 @@ pub fn own_features(build: &BuildSelection) -> Result<OwnFeatures, Error> {
     if build.resolution.offline {
         cmd.arg("--offline");
     }
+    run_command(cmd, "cargo metadata")
+}
+
+/// The features of the package `build` selects.
+///
+/// # Errors
+/// Fails when cargo cannot be run, or the package cannot be chosen.
+pub fn own_features(build: &BuildSelection) -> Result<OwnFeatures, Error> {
     parse(
-        &run_command(cmd, "cargo metadata")?,
+        &metadata_json(build)?,
         build.package.first().map(String::as_str),
     )
+}
+
+#[derive(Deserialize)]
+struct Root {
+    workspace_root: String,
+}
+
+/// The workspace directory in `cargo metadata` output.
+///
+/// # Errors
+/// Fails when the output is unreadable.
+pub fn parse_workspace_root(json: &str) -> Result<String, Error> {
+    Ok(serde_json::from_str::<Root>(json)?.workspace_root)
+}
+
+/// The workspace directory of the project `build` selects.
+///
+/// # Errors
+/// Fails when cargo cannot be run or its output is unreadable.
+pub fn workspace_root(build: &BuildSelection) -> Result<String, Error> {
+    parse_workspace_root(&metadata_json(build)?)
 }
 
 #[cfg(test)]
@@ -109,6 +135,14 @@ mod tests {
         {"name":"a","features":{"default":["x"],"x":[]}},
         {"name":"b","features":{}}
     ]}"#;
+
+    #[test]
+    fn the_workspace_root_is_read_from_the_metadata() {
+        let json = r#"{"packages":[],"workspace_root":"/work/app"}"#;
+
+        assert_eq!(parse_workspace_root(json).unwrap(), "/work/app");
+        assert!(parse_workspace_root(r#"{"packages":[]}"#).is_err());
+    }
 
     #[test]
     fn picks_the_named_package_and_its_feature_table() {
