@@ -4,7 +4,14 @@ version = "0.1.0"
 edition = "2024"
 description = "Explain why features, crates and symbols stay in your Rust build"
 license = "MIT OR Apache-2.0"
-exclude = ["poc"]
+repository = "https://github.com/hirosassa/cargo-bonsai"
+readme = "README.md"
+# Local working notes and CI config are not part of the published crate.
+exclude = ["CLAUDE.local.md", ".github"]
+keywords = ["cargo", "build-time", "binary-size", "features", "dependencies"]
+categories = ["development-tools::cargo-plugins", "development-tools::build-utils"]
+# Driven by `ruzstd` (via `object`); the `msrv` CI job keeps it true.
+rust-version = "1.87"
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }

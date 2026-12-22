@@ -1,0 +1,158 @@
+# cargo-bonsai
+
+Explain why features, crates and symbols stay in your Rust build, so you know what to
+prune to cut **build time** and **binary size**.
+
+```
+cargo bonsai features <crate> <feature>   why is this feature enabled?
+cargo bonsai time                         which crates take the longest to compile?
+cargo bonsai report                       what does each direct dependency cost?
+cargo bonsai why <symbol>                 what keeps this symbol in the binary?
+```
+
+Rust has no tree shaking of the kind JavaScript bundlers do: a dependency you merely
+`use` is compiled in full, and a feature enabled anywhere in the graph is enabled
+everywhere. `cargo-bonsai` answers the questions that come before pruning:
+
+- **Who turned that feature on?** `cargo tree -i` shows the dependents, but not the
+  feature chain. `features` follows it back to the command line.
+- **What is my build time spent on?** `time` runs a clean `cargo build --timings` and
+  reads the critical path out of it.
+- **Which dependency should I drop first?** `report` attributes time and size to each
+  direct dependency, counting only what removing it would actually save.
+- **Why is this function still in my binary?** `why` asks the linker.
+
+## Install
+
+```sh
+cargo install cargo-bonsai
+# or, from source
+cargo install --git https://github.com/hirosassa/cargo-bonsai
+```
+
+It needs a working `cargo` and `rustc` on `PATH`. `why` needs macOS, or Linux with a
+rustup toolchain (it uses the `lld` that ships with rustc).
+
+All commands accept the usual cargo selection flags (`--manifest-path`, `-p`,
+`--features`, `--no-default-features`, `--all-features`, `--target`, `--locked`,
+`--offline`) and the global `--json` flag. The examples below were run on a real
+project; long feature lists and paths are shortened with `...`.
+
+## `features`: why is this feature enabled?
+
+```
+$ cargo bonsai features tokio rt
+tokio v1.54.1 feature "rt"
+  <- tokio v1.54.1 feature "rt-multi-thread"
+  <- ksnotify v0.0.0 (/path/to/ksnotify)
+  <- ksnotify v0.0.0 (/path/to/ksnotify) feature "default" [requested on the command line]
+```
+
+It prints the shortest chain from the feature back to whoever requested it, using
+cargo's own resolution (`cargo tree -e features --invert`), so it agrees with what cargo
+builds. When a crate appears in several versions, name one as `crate@version`.
+Dev-dependencies are ignored unless you pass `--with-dev`.
+
+## `time`: where does the build time go?
+
+```
+$ cargo bonsai time --top 5
+*  13.53s  aws-lc-sys v0.47.0 @ build-script (run)  [prebuilt-nasm]
+*  12.89s  octocrab v0.54.9  [default,default-client,follow-redirect,...]
+    4.99s  ring v0.17.14 @ build-script (run)  [alloc,default,dev_urandom_fallback]
+    4.54s  thiserror v1.0.69 @ build-script (run)
+    4.49s  futures-util v0.3.34  [alloc,async-await,async-await-macro,...]
+
+build took 34.07s; durations are wall-clock and overlap; * = on the critical path
+critical path: libc v0.2.191 @ build-script -> ... -> octocrab v0.54.9 -> ksnotify v0.0.0 @ ksnotify "bin"
+```
+
+It builds from scratch in a throw-away target directory (your `target/` is untouched,
+and `RUSTC_WRAPPER` caches such as sccache are bypassed so nothing is served from
+cache). Pass `--release` and `--jobs` to match the build you care about. Speeding up
+anything off the critical path will not shorten the build.
+
+## `report`: what does each dependency cost?
+
+```
+$ cargo bonsai report --release --top 6
+excl time  incl time   excl size   incl size  crates  dependency of ksnotify v0.0.0 (...)
+   53.15s    205.84s   243.1 KiB     1.7 MiB      40  octocrab v0.54.9  [default,...]
+   33.30s    192.98s   213.4 KiB     1.6 MiB      26  gitlab v0.1905.0  [async-trait,...]
+   17.06s     77.32s   237.4 KiB   434.7 KiB      11  handlebars v6.4.4  [default]
+    6.85s     30.04s   222.5 KiB   256.8 KiB       6  serde_yml v0.0.13  [default]
+    4.85s     19.32s    13.7 KiB   526.5 KiB       4  env_logger v0.11.11  [...]
+    1.86s      1.86s    19.3 KiB    19.3 KiB       1  anyhow v1.0.104  [default,std]
+ksnotify itself: 2.81s, 74.6 KiB
+not attributed to any package: 4.9 MiB (std/core/alloc, generics they instantiate, C code; ...)
+excl = only through that dependency (what removing it would save); incl = also counts crates shared with others
+times are wall-clock sums and sizes come from symbol names, so treat them as a guide for where to look
+```
+
+For every direct dependency of the examined package:
+
+- **excl** counts only the crates reachable through that dependency alone. This is what
+  removing it would save.
+- **incl** also counts crates it shares with other dependencies.
+- The last column lists the features that are enabled, which is where to look first.
+
+Sizes come from the symbols in the linked binary, so they need a binary target; for a
+library-only package the size columns are left out. Use `--bin` to choose among several
+binaries, and `--release` for sizes that mean something.
+
+## `why`: what keeps a symbol in the binary?
+
+```
+$ cargo bonsai why handlebars::helpers::helper_extras::AND_HELPER
+handlebars::helpers::helper_extras::AND_HELPER  [handlebars]
+  <- <handlebars::registry::Registry>::setup_builtins  [handlebars]
+  <- <handlebars::registry::Registry>::new  [handlebars]
+  <- <ksnotify::template::Template>::is_same_build  [ksnotify]
+  <- <ksnotify::ci::notifier::gitlab::GitlabNotifier>::retrieve_same_build_comment  [ksnotify]
+  ...
+  <- ksnotify::run  [ksnotify]
+  <- ksnotify::main  [ksnotify]
+  <- _main
+```
+
+`why` builds the binary, finds the symbol whose demangled name contains your query, then
+relinks with the linker's "why is this live" option (`-why_live` on macOS, lld's
+`--why-live` on Linux) and prints the shortest reference chain. If the query matches
+several symbols they are listed so you can narrow it down.
+
+## JSON output
+
+`--json` works with every command. The schema is separate from the internal types and
+pinned by tests. Durations are seconds rounded to milliseconds; sizes are byte counts,
+`null` when there is no binary to size:
+
+```sh
+cargo bonsai --json report --release | jq '.dependencies[0]'
+```
+
+## Limitations
+
+- **Sizes are a heuristic**, in the spirit of `cargo-bloat`: a symbol is charged to the
+  crate its name says, so generic code is charged to whoever instantiates it, and
+  `std`/`core`/`alloc`, C code and the like are reported as *not attributed*. Crates that
+  appear in several versions are not split between them.
+- A crate whose library name differs from its package name (for example `serde_yml`,
+  whose library is `serde_yaml`) is reported as 0 B. `why` takes the library name.
+- Times are wall-clock sums over units that run in parallel: a guide to where to look,
+  not a promise of how much faster a build will get.
+- A debug build is the default. Pass `--release` when the sizes matter.
+- `why` supports macOS and Linux only. Linux needs a rustup toolchain that ships
+  `rust-lld`.
+- The feature lists in `time` and `report` come from `cargo build --timings`, which only
+  includes them in recent cargo versions (1.87 does not). The minimum supported Rust
+  version, 1.87, is the version `cargo-bonsai` itself builds with.
+- `[patch]`ed crates with the same name and version share timings.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.

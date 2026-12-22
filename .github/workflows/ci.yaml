@@ -1,0 +1,75 @@
+name: ci
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # `why` relinks with the platform linker and the e2e tests drive real cargo, so both
+  # platforms the tool supports are tested.
+  test:
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install stable
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: test-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: Run cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run cargo test
+        run: cargo test --locked
+
+  # `rust-version` in Cargo.toml is a promise; this keeps it true. Only the unit tests run:
+  # the e2e tests inspect the output of the cargo that happens to be installed, and
+  # 1.87's `--timings` report predates the data they check.
+  # Keep 1.87 in sync with `rust-version`.
+  msrv:
+    name: MSRV (1.87)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install 1.87
+        run: |
+          rustup toolchain install 1.87 --profile minimal
+          rustup default 1.87
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: msrv
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build
+        run: cargo build --locked --all-targets
+
+      - name: Run the unit tests
+        run: cargo test --locked --lib
