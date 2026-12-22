@@ -7,7 +7,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/hirosassa/cargo-bonsai"
 readme = "README.md"
 # Local working notes and CI config are not part of the published crate.
-exclude = ["CLAUDE.local.md", ".github"]
+exclude = ["CLAUDE.local.md", ".github", "RELEASING.md"]
 keywords = ["cargo", "build-time", "binary-size", "features", "dependencies"]
 categories = ["development-tools::cargo-plugins", "development-tools::build-utils"]
 # Driven by `ruzstd` (via `object`); the `msrv` CI job keeps it true.

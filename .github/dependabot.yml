@@ -1,0 +1,21 @@
+version: 2
+updates:
+  # Keep the workflows' actions up to date; update-actions-lock.yaml regenerates
+  # actions.lock on these pull requests.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns:
+          - '*'
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns:
+          - '*'
