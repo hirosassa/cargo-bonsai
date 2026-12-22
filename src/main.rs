@@ -2,6 +2,7 @@ use std::error::Error;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use cargo_bonsai::ablate::{self, AblateOptions};
 use cargo_bonsai::breakdown::{self, breakdown};
 use cargo_bonsai::cargo_build::{self, TimeOptions};
 use cargo_bonsai::cargo_tree::{self, TreeOptions};
@@ -75,6 +76,11 @@ enum Command {
         #[command(flatten)]
         options: TimeOptions,
     },
+    /// Measure what each feature costs by rebuilding without it, one feature at a time
+    Ablate {
+        #[command(flatten)]
+        options: AblateOptions,
+    },
     /// Show the reference chain that keeps a symbol in the linked binary
     Why {
         /// Part of the symbol's demangled name, e.g. `serde_json::de::from_str`
@@ -99,6 +105,8 @@ enum Outcome {
     Time(timings::Timings, usize, bool),
     Report(breakdown::Breakdown, Detail, usize),
     Why(Vec<why_live::Chain>),
+    Ablate(ablate::Ablation),
+    AblatePlan(ablate::Plan),
 }
 
 fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
@@ -152,6 +160,12 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
                 top,
             ))
         }
+        Command::Ablate { options } if options.plan => {
+            Ok(Outcome::AblatePlan(ablate::plan(&options)?))
+        }
+        Command::Ablate { options } => Ok(Outcome::Ablate(ablate::run(&options, &mut |step| {
+            eprintln!("building {step}...");
+        })?)),
         Command::Why { symbol, options } => {
             cargo_why::ensure_supported()?;
             let built = cargo_why::build(&options)?;
@@ -176,6 +190,10 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
         (Outcome::Report(result, detail, top), true) => json::report_with(result, *top, detail),
         (Outcome::Why(chains), false) => Ok(text::why(chains)),
         (Outcome::Why(chains), true) => json::why(chains),
+        (Outcome::Ablate(result), false) => Ok(text::ablate(result)),
+        (Outcome::Ablate(result), true) => json::ablate(result),
+        (Outcome::AblatePlan(plan), false) => Ok(text::ablate_plan(plan)),
+        (Outcome::AblatePlan(plan), true) => json::ablate_plan(plan),
     }
 }
 

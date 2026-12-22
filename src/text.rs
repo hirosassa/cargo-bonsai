@@ -1,5 +1,6 @@
 //! Human-readable rendering of command results.
 
+use crate::ablate::{Ablation, Outcome, Plan};
 use crate::breakdown::{Breakdown, Row};
 use crate::cost::Cost;
 use crate::detail::Detail;
@@ -135,6 +136,135 @@ fn format_bytes(bytes: u64) -> String {
         }
     }
     format!("{bytes} B")
+}
+
+fn signed_bytes(bytes: i64) -> String {
+    let sign = if bytes < 0 { "-" } else { "" };
+    format!("{sign}{}", format_bytes(bytes.unsigned_abs()))
+}
+
+/// Seconds with two decimals; a difference too small to show is `0.00`, never `-0.00`.
+fn signed_seconds(seconds: f64) -> String {
+    let text = format!("{seconds:.2}");
+    if text == "-0.00" {
+        "0.00".to_owned()
+    } else {
+        text
+    }
+}
+
+/// Renders the builds `ablate --plan` would run.
+#[must_use]
+pub fn ablate_plan(plan: &Plan) -> String {
+    let lines: Vec<String> = plan
+        .builds
+        .iter()
+        .enumerate()
+        .map(|(i, build)| {
+            let what = match &build.feature {
+                None => "baseline".to_owned(),
+                Some(feature) if build.also_removed.is_empty() => format!("without `{feature}`"),
+                Some(feature) => format!(
+                    "without `{feature}` (also removes {})",
+                    build.also_removed.join(", ")
+                ),
+            };
+            format!(
+                "{:>3}. {what}\n       {}\n",
+                i.saturating_add(1),
+                build.command
+            )
+        })
+        .collect();
+    format!(
+        "{} builds for {}, one after the other (nothing was built):\n{}",
+        plan.builds.len(),
+        plan.package,
+        lines.concat()
+    )
+}
+
+/// Renders what each feature costs, the one that saves the most size first.
+#[must_use]
+pub fn ablate(result: &Ablation) -> String {
+    let header = [
+        "feature",
+        "removed with",
+        "size saved",
+        "time saved",
+        "crates gone",
+    ];
+    let cells: Vec<[String; 5]> = result
+        .rows
+        .iter()
+        .map(|row| {
+            let removed_with = if row.also_removed.is_empty() {
+                "-".to_owned()
+            } else {
+                row.also_removed.join(", ")
+            };
+            match &row.outcome {
+                Outcome::Built(delta) => [
+                    row.feature.clone(),
+                    removed_with,
+                    delta.bytes.map_or_else(|| "-".to_owned(), signed_bytes),
+                    format!("{}s", signed_seconds(delta.seconds)),
+                    delta.removed_crates.len().to_string(),
+                ],
+                Outcome::Failed(error) => [
+                    row.feature.clone(),
+                    removed_with,
+                    format!("build failed ({error})"),
+                    String::new(),
+                    String::new(),
+                ],
+            }
+        })
+        .collect();
+    let widths: Vec<usize> = (0..header.len())
+        .map(|column| {
+            cells
+                .iter()
+                .filter_map(|row| row.get(column))
+                // A failure message runs on past its column instead of widening it.
+                .filter(|cell| !cell.starts_with("build failed"))
+                .map(|cell| cell.chars().count())
+                .chain(header.get(column).map(|h| h.chars().count()))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let line = |columns: &[&str]| {
+        let padded: Vec<String> = columns
+            .iter()
+            .zip(&widths)
+            .enumerate()
+            .map(|(i, (cell, w))| {
+                // The failure message in `size saved` runs on instead of being padded.
+                if i < 2 {
+                    format!("{cell:<w$}")
+                } else {
+                    format!("{cell:>w$}")
+                }
+            })
+            .collect();
+        format!("{}\n", padded.join("  ").trim_end())
+    };
+    let mut out = line(&header);
+    for row in &cells {
+        let columns: Vec<&str> = row.iter().map(String::as_str).collect();
+        out.push_str(&line(&columns));
+    }
+    let baseline = result.baseline_bytes.map_or_else(String::new, |b| {
+        format!(" (baseline binary: {})", format_bytes(b))
+    });
+    out.push_str("Each row removes one feature of ");
+    out.push_str(&result.package);
+    out.push_str(" and rebuilds");
+    out.push_str(&baseline);
+    out.push_str("; `removed with` lists the features that had to go as well.\n");
+    out.push_str("Times are wall-clock from a single measurement: treat them as a rough guide.\n");
+    out
 }
 
 fn render_row(row: &Row, with_sizes: bool) -> String {

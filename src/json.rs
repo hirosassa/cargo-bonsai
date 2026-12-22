@@ -5,6 +5,7 @@
 
 use serde::Serialize;
 
+use crate::ablate::{Ablation, Outcome, Plan};
 use crate::breakdown::Breakdown;
 use crate::cost::Cost;
 use crate::detail::Detail;
@@ -284,6 +285,111 @@ pub fn report_with(
                 })
                 .collect()
         }),
+    })
+}
+
+#[derive(Serialize)]
+struct PlanBuild {
+    /// `null` for the baseline build.
+    feature: Option<String>,
+    also_removed: Vec<String>,
+    command: String,
+}
+
+#[derive(Serialize)]
+struct AblatePlan {
+    package: String,
+    builds: Vec<PlanBuild>,
+}
+
+/// The builds `ablate --plan` would run.
+///
+/// # Errors
+/// Fails only if serialisation does.
+pub fn ablate_plan(plan: &Plan) -> Result<String, serde_json::Error> {
+    to_string(&AblatePlan {
+        package: plan.package.clone(),
+        builds: plan
+            .builds
+            .iter()
+            .map(|b| PlanBuild {
+                feature: b.feature.clone(),
+                also_removed: b.also_removed.clone(),
+                command: b.command.clone(),
+            })
+            .collect(),
+    })
+}
+
+#[derive(Serialize)]
+struct CrateBytes {
+    #[serde(rename = "crate")]
+    krate: String,
+    bytes: i64,
+}
+
+/// What removing a feature changed; the measurements are `null` when the build failed.
+#[derive(Serialize)]
+struct AblateRow {
+    feature: String,
+    also_removed: Vec<String>,
+    /// The compiler's first error line when the build without the feature failed.
+    build_failed: Option<String>,
+    /// Binary size saved; `null` without a binary.
+    size_saved_bytes: Option<i64>,
+    /// Wall-clock seconds saved, to the millisecond: one measurement, not a benchmark.
+    time_saved_seconds: Option<f64>,
+    removed_crates: Option<Vec<String>>,
+    crate_size_saved: Option<Vec<CrateBytes>>,
+}
+
+#[derive(Serialize)]
+struct Ablate {
+    package: String,
+    baseline_bytes: Option<u64>,
+    rows: Vec<AblateRow>,
+}
+
+/// # Errors
+/// Fails only if serialisation does.
+pub fn ablate(result: &Ablation) -> Result<String, serde_json::Error> {
+    to_string(&Ablate {
+        package: result.package.clone(),
+        baseline_bytes: result.baseline_bytes,
+        rows: result
+            .rows
+            .iter()
+            .map(|row| {
+                let mut out = AblateRow {
+                    feature: row.feature.clone(),
+                    also_removed: row.also_removed.clone(),
+                    build_failed: None,
+                    size_saved_bytes: None,
+                    time_saved_seconds: None,
+                    removed_crates: None,
+                    crate_size_saved: None,
+                };
+                match &row.outcome {
+                    Outcome::Built(delta) => {
+                        out.size_saved_bytes = delta.bytes;
+                        out.time_saved_seconds = Some(rounded(delta.seconds));
+                        out.removed_crates = Some(delta.removed_crates.clone());
+                        out.crate_size_saved = Some(
+                            delta
+                                .crate_bytes
+                                .iter()
+                                .map(|(krate, bytes)| CrateBytes {
+                                    krate: krate.clone(),
+                                    bytes: *bytes,
+                                })
+                                .collect(),
+                        );
+                    }
+                    Outcome::Failed(error) => out.build_failed = Some(error.clone()),
+                }
+                out
+            })
+            .collect(),
     })
 }
 

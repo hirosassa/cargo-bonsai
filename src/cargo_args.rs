@@ -6,7 +6,7 @@ use std::process::Command;
 use crate::cargo_messages::rendered_errors;
 
 /// Which build to examine; mirrors the matching cargo flags.
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Clone, clap::Args)]
 pub struct BuildSelection {
     #[arg(long)]
     pub manifest_path: Option<PathBuf>,
@@ -26,7 +26,7 @@ pub struct BuildSelection {
 }
 
 /// Flags that keep cargo from touching the lockfile or the network.
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Clone, clap::Args)]
 pub struct ResolutionFlags {
     #[arg(long)]
     pub locked: bool,
