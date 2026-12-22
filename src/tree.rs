@@ -80,7 +80,18 @@ pub fn parse(text: &str) -> Result<EnablerGraph, ParseError> {
 
         let id = node.id.clone();
         match stack.last() {
-            Some(parent) if *parent == id => return Err(ParseError::SelfReference(id.to_string())),
+            // A feature named like its optional dependency (`tok = ["dep:tok", "tok/rt"]`) makes
+            // cargo print a real edge from the feature to itself; it
+            // adds nothing to a chain. With several versions of the crate the same text could
+            // be two different features, so that case cannot be told apart.
+            Some(parent) if *parent == id => {
+                let several_versions = packages_by_name
+                    .get(node.package_name.as_str())
+                    .is_some_and(|versions| versions.len() > 1);
+                if several_versions || matches!(node.kind, NodeKind::Package) {
+                    return Err(ParseError::SelfReference(id.to_string()));
+                }
+            }
             Some(parent) => {
                 let children = graph.enablers.entry(parent.clone()).or_default();
                 if !children.contains(&id) {
@@ -455,10 +466,51 @@ mod tests {
     }
 
     #[test]
+    fn a_feature_enabling_itself_is_ignored_when_the_crate_has_one_version() {
+        // Verbatim `cargo tree` output for hy's `tok = ["dep:tok", "tok/rt"]`.
+        let graph = parse(
+            "0tok v0.1.0 (/t)\n\
+             1tok feature \"default\"\n\
+             2hy v0.1.0 (/h)\n\
+             3hy feature \"default\"\n\
+             4app v0.1.0 (/a)\n\
+             5app feature \"default\" (command-line)\n\
+             3hy feature \"tok\"\n\
+             4app v0.1.0 (/a) (*)\n\
+             4hy feature \"tok\" (*)\n\
+             1tok feature \"rt\"\n\
+             2hy feature \"tok\" (*)\n",
+        )
+        .unwrap();
+
+        let chain = explain(&graph, "tok", "rt").unwrap();
+
+        assert_eq!(
+            labels(&chain),
+            vec![
+                "tok v0.1.0 (/t) feature \"rt\"",
+                "hy v0.1.0 (/h) feature \"tok\"",
+                "app v0.1.0 (/a)",
+                "app v0.1.0 (/a) feature \"default\"",
+            ]
+        );
+    }
+
+    #[test]
     fn a_feature_enabling_itself_across_versions_is_rejected() {
         // semver trick: dep 0.3's `std` forwards to dep 0.4's `std`, printed with the same text.
-        let err = parse("0dep v0.4.0 (/d4)\n1dep feature \"std\"\n2dep feature \"std\" (*)\n")
-            .unwrap_err();
+        let err = parse(
+            "0dep v0.4.0 (/d4)\n1dep feature \"std\"\n2dep feature \"std\" (*)\n\
+             0dep v0.3.0 (/d3)\n",
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, ParseError::SelfReference(_)));
+    }
+
+    #[test]
+    fn a_package_depending_on_itself_is_rejected() {
+        let err = parse("0a v0.1.0 (/a)\n1a v0.1.0 (/a) (*)\n").unwrap_err();
 
         assert!(matches!(err, ParseError::SelfReference(_)));
     }

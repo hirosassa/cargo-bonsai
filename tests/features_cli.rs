@@ -87,6 +87,42 @@ fn explains_feature_enabled_through_umbrella_feature() {
 }
 
 #[test]
+fn a_feature_named_like_its_optional_dependency_is_explained() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    krate(
+        root,
+        "tok",
+        &manifest("tok", "0.1.0", "\n[features]\nrt = []\n"),
+    );
+    krate(
+        root,
+        "hy",
+        &manifest(
+            "hy",
+            "0.1.0",
+            "\n[dependencies]\ntok = { path = \"../tok\", optional = true }\n\
+             [features]\ntok = [\"dep:tok\", \"tok/rt\"]\n",
+        ),
+    );
+    krate(
+        root,
+        "app",
+        &manifest(
+            "app",
+            "0.1.0",
+            "\n[dependencies]\nhy = { path = \"../hy\", features = [\"tok\"] }\n",
+        ),
+    );
+
+    let out = features(&root.join("app/Cargo.toml"), &["features", "tok", "rt"]);
+
+    let text = success_stdout(&out);
+    assert!(text.contains("hy v0.1.0 ("), "{text}");
+    assert!(text.contains("feature \"tok\""), "{text}");
+}
+
+#[test]
 fn a_feature_that_is_not_enabled_is_an_error() {
     let dir = app_and_dep(
         "\n[features]\nrt = []\n",
