@@ -154,14 +154,11 @@ fn common_args(options: &WhyOptions) -> Vec<String> {
 /// Fails when the build fails or produces no (or an ambiguous) binary.
 pub fn build(options: &WhyOptions) -> Result<Built, WhyError> {
     let dir = tempfile::tempdir()?;
-    let mut args = vec![
-        "build".to_owned(),
-        "--message-format".to_owned(),
-        "json".to_owned(),
-    ];
-    args.extend(common_args(options));
+    let common = common_args(options);
+    let mut args = vec!["build", "--message-format", "json"];
+    args.extend(common.iter().map(String::as_str));
     if let Some(bin) = &options.bin {
-        args.extend(["--bin".to_owned(), bin.clone()]);
+        args.extend(["--bin", bin]);
     }
 
     let stdout = clean_build(dir.path(), &options.build, args, "cargo build")?;

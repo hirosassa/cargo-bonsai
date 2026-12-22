@@ -259,6 +259,7 @@ fn json_output_lists_the_chain_with_the_requested_flag() {
     assert_eq!(json.pointer("/chain/3/requested").unwrap(), true);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_parse_error_is_printed_as_one_error_line() {
     let dir = tempfile::tempdir().unwrap();

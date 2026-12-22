@@ -169,6 +169,20 @@ mod tests {
         assert!(out.starts_with("cargo "), "{out}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn run_command_rejects_non_utf8_stdout() {
+        let mut cmd = Command::new("printf");
+        cmd.arg("\\377");
+
+        let err = run_command(cmd, "printf").unwrap_err();
+
+        assert!(
+            matches!(err, CargoError::NotUtf8 { what: "printf" }),
+            "{err:?}"
+        );
+    }
+
     #[test]
     fn run_command_reports_a_missing_program() {
         let cmd = Command::new("/nonexistent/program");

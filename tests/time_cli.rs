@@ -118,6 +118,9 @@ fn a_failing_cargo_run_is_printed_as_one_error_line() {
         "{stderr}"
     );
     assert!(stderr.contains("does not exist"), "{stderr}");
-    assert!(stderr.ends_with('\n') && !stderr.trim_end().contains("\nerror: "));
+    assert!(
+        stderr.ends_with('\n') && !stderr.trim_end().contains("\nerror: "),
+        "{stderr}"
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "");
 }

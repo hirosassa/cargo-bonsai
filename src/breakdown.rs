@@ -75,7 +75,7 @@ pub fn single_root(graph: &DepGraph) -> Result<&Package, Error> {
 }
 
 /// What the timing report says about one package, summed over all its units.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 struct PackageUnits<'a> {
     seconds: f64,
     features: BTreeSet<&'a str>,
