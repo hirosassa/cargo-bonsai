@@ -1,6 +1,7 @@
 //! Finer-grained size views of the linked binary that `report` can append: bytes per module
 //! and generic functions instantiated several times.
 
+use crate::lines::FileSizes;
 use crate::symbols::{Duplicate, Error, duplicates, sizes_by_module};
 
 /// What the user asked `report` to show beyond the per-dependency table.
@@ -8,6 +9,7 @@ use crate::symbols::{Duplicate, Error, duplicates, sizes_by_module};
 pub struct Detail {
     pub modules: Option<ModuleSizes>,
     pub duplicates: Option<Vec<Duplicate>>,
+    pub files: Option<FileSizes>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +41,7 @@ impl Detail {
         Ok(Self {
             modules,
             duplicates,
+            files: None,
         })
     }
 }

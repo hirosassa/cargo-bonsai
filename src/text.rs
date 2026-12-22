@@ -4,6 +4,7 @@ use crate::ablate::{Ablation, Outcome, Plan};
 use crate::breakdown::{Breakdown, Row};
 use crate::cost::Cost;
 use crate::detail::Detail;
+use crate::lines::FileSizes;
 use crate::symbols;
 use crate::timings::{Timings, Unit};
 use crate::tree::Chain;
@@ -361,6 +362,35 @@ pub fn report(breakdown: &Breakdown, top: usize) -> String {
     )
 }
 
+/// The per-file table: the `top` largest files, one line for the rest, and the symbols the
+/// line tables do not cover, so that the rows add up to the binary's symbol bytes.
+fn files_section(files: &FileSizes, top: usize) -> String {
+    let (shown, omitted_files, omitted_bytes) = files.split_top(top);
+    let mut lines: Vec<String> = shown
+        .iter()
+        .map(|(path, bytes)| format!("{:>10}  {path}\n", format_bytes(*bytes)))
+        .collect();
+    if omitted_files > 0 {
+        let plural = if omitted_files == 1 { "file" } else { "files" };
+        lines.push(format!(
+            "{:>10}  ({omitted_files} more {plural})\n",
+            format_bytes(omitted_bytes)
+        ));
+    }
+    lines.push(format!(
+        "{:>10}  (no line info)\n",
+        format_bytes(files.no_line_info)
+    ));
+    let folded = files
+        .depth
+        .map(|depth| format!(", folded to {depth} path components"))
+        .unwrap_or_default();
+    format!(
+        "size by source file (largest first{folded}; paths relative to the workspace)\n{}",
+        lines.concat()
+    )
+}
+
 /// [`report`] followed by the module and duplicate views that were asked for.
 #[must_use]
 pub fn report_with(breakdown: &Breakdown, top: usize, detail: &Detail) -> String {
@@ -377,6 +407,9 @@ pub fn report_with(breakdown: &Breakdown, top: usize, detail: &Detail) -> String
             "size by module ({} path segments, largest first; core/alloc/compiler_builtins are listed on their own)\n{rows}",
             modules.depth
         ));
+    }
+    if let Some(files) = &detail.files {
+        sections.push(files_section(files, top));
     }
     if let Some(found) = &detail.duplicates {
         let rows = if found.is_empty() {
@@ -680,6 +713,7 @@ mod tests {
                 instances: 3,
                 bytes: 4096,
             }]),
+            files: None,
         };
 
         let plain = report(&result, 1);
@@ -693,5 +727,65 @@ mod tests {
             text.contains("   4.0 KiB      3x  core::ptr::drop_glue\n"),
             "{text}"
         );
+    }
+
+    fn files_detail(depth: Option<usize>) -> Detail {
+        Detail {
+            files: Some(crate::lines::FileSizes {
+                depth,
+                rows: vec![
+                    ("src/big.rs".to_owned(), 3000),
+                    ("src/small.rs".to_owned(), 200),
+                    ("library/core/src/fmt/mod.rs".to_owned(), 100),
+                ],
+                no_line_info: 2048,
+            }),
+            ..Detail::default()
+        }
+    }
+
+    fn app_report() -> crate::breakdown::Breakdown {
+        use crate::breakdown::breakdown;
+        use crate::dep_graph::parse;
+        use std::collections::BTreeMap;
+
+        let graph = parse("0app v1.0.0\n").unwrap();
+        let timings = timings_of(
+            r#"{"i":0,"name":"app","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":1.0,"sections":null}"#,
+        );
+        breakdown(&graph, &timings, Some(&BTreeMap::new())).unwrap()
+    }
+
+    #[test]
+    fn files_section_follows_the_unchanged_report_and_sums_to_the_whole() {
+        let result = app_report();
+
+        let text = report_with(&result, 5, &files_detail(None));
+
+        assert!(text.starts_with(&report(&result, 5)), "{text}");
+        assert!(
+            text.contains("size by source file (largest first"),
+            "{text}"
+        );
+        assert!(text.contains("   2.9 KiB  src/big.rs\n"), "{text}");
+        assert!(text.contains("   2.0 KiB  (no line info)\n"), "{text}");
+        assert!(!text.contains("more files"), "{text}");
+    }
+
+    #[test]
+    fn files_beyond_top_are_summed_into_one_line_so_the_table_still_adds_up() {
+        let text = report_with(&app_report(), 1, &files_detail(None));
+
+        assert!(text.contains("src/big.rs"), "{text}");
+        assert!(!text.contains("src/small.rs"), "{text}");
+        assert!(text.contains("     300 B  (2 more files)\n"), "{text}");
+        assert!(text.contains("(no line info)"), "{text}");
+    }
+
+    #[test]
+    fn a_folded_files_table_says_how_deep_it_goes() {
+        let text = report_with(&app_report(), 5, &files_detail(Some(2)));
+
+        assert!(text.contains("folded to 2 path components"), "{text}");
     }
 }

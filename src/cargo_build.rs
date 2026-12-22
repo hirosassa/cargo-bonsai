@@ -2,7 +2,8 @@
 //! binary it produced).
 
 use std::fs;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use crate::cargo_args::{BuildSelection, CargoError, clean_build};
 use crate::cargo_messages;
@@ -34,6 +35,9 @@ pub struct ReportBuild {
     pub timings_html: String,
     /// The linked executable; `None` for a library-only build.
     pub binary: Option<Vec<u8>>,
+    /// DWARF kept apart from the binary (a macOS `.dSYM`); `None` when it is inside the
+    /// binary or not requested.
+    pub debug: Option<Vec<u8>>,
     /// Every unit the build consisted of, fresh ones included (the timing report lists only
     /// units that were recompiled).
     pub units: Vec<cargo_messages::BuiltUnit>,
@@ -46,7 +50,7 @@ pub struct ReportBuild {
 /// Fails when cargo cannot be run, the build fails, or the report is missing.
 pub fn run(options: &TimeOptions) -> Result<String, BuildError> {
     let target_dir = tempfile::tempdir()?;
-    Ok(build(target_dir.path(), options, false, None)?.timings_html)
+    Ok(build(target_dir.path(), options, false, None, false)?.timings_html)
 }
 
 /// Like [`run`], but also keeps the built binary so its symbols can be sized. `bin` picks
@@ -56,7 +60,24 @@ pub fn run(options: &TimeOptions) -> Result<String, BuildError> {
 /// Fails like [`run`], and when several binaries were built.
 pub fn run_for_report(options: &TimeOptions, bin: Option<&str>) -> Result<ReportBuild, BuildError> {
     let target_dir = tempfile::tempdir()?;
-    build(target_dir.path(), options, true, bin)
+    build(target_dir.path(), options, true, bin, false)
+}
+
+/// Like [`run_for_report`], but built so that symbols can be tied to source lines.
+///
+/// This adds line tables (and on macOS a `.dSYM`) to the binary. Rust code is generated as
+/// before, so crate sizes are the same as in [`run_for_report`]; only the crate hash inside
+/// mangled names differs. The one visible change is the C `main` shim, which rustc makes a few
+/// bytes larger when there is debug info.
+///
+/// # Errors
+/// Fails like [`run_for_report`].
+pub fn run_for_report_with_lines(
+    options: &TimeOptions,
+    bin: Option<&str>,
+) -> Result<ReportBuild, BuildError> {
+    let target_dir = tempfile::tempdir()?;
+    build(target_dir.path(), options, true, bin, true)
 }
 
 /// Like [`run_for_report`], but builds into `target_dir`, which the caller owns.
@@ -72,7 +93,7 @@ pub fn run_for_report_in(
     options: &TimeOptions,
     bin: Option<&str>,
 ) -> Result<ReportBuild, BuildError> {
-    build(target_dir, options, true, bin)
+    build(target_dir, options, true, bin, false)
 }
 
 fn build(
@@ -80,6 +101,7 @@ fn build(
     options: &TimeOptions,
     keep_binary: bool,
     bin: Option<&str>,
+    with_lines: bool,
 ) -> Result<ReportBuild, BuildError> {
     let mut args = vec!["build", "--timings", "--color", "never"];
     if keep_binary {
@@ -96,15 +118,26 @@ fn build(
         args.extend(["--jobs", jobs]);
     }
 
+    if with_lines {
+        args.extend(line_info_args(options.release));
+    }
+
     let stdout = clean_build(target_dir, &options.build, args, "cargo build")?;
-    let binary = if keep_binary {
+    let (binary, debug) = if keep_binary {
         match cargo_messages::binary(&stdout, bin) {
-            Ok(bin) => Some(fs::read(bin.path)?),
-            Err(cargo_messages::Error::NoBinary) => None,
+            Ok(bin) => {
+                let debug = if with_lines {
+                    read_dsym(&bin.path)?
+                } else {
+                    None
+                };
+                (Some(fs::read(&bin.path)?), debug)
+            }
+            Err(cargo_messages::Error::NoBinary) => (None, None),
             Err(other) => return Err(other.into()),
         }
     } else {
-        None
+        (None, None)
     };
     let timings_html =
         fs::read_to_string(target_dir.join("cargo-timings").join("cargo-timing.html"))?;
@@ -116,6 +149,56 @@ fn build(
     Ok(ReportBuild {
         timings_html,
         binary,
+        debug,
         units,
     })
+}
+
+/// `--config` overrides that put line tables where [`crate::lines`] can read them.
+///
+/// A `dev` build already has full debug info, so only its location needs fixing. macOS
+/// leaves DWARF in the object files unless a `.dSYM` is asked for. Linux keeps it in the
+/// ELF (`split-debuginfo = "off"`), which is simpler than a `.dwp`.
+fn line_info_args(release: bool) -> Vec<&'static str> {
+    let mut args = Vec::new();
+    if release {
+        args.extend(["--config", "profile.release.debug=\"line-tables-only\""]);
+    }
+    if cfg!(target_os = "macos") {
+        args.extend([
+            "--config",
+            if release {
+                "profile.release.split-debuginfo=\"packed\""
+            } else {
+                "profile.dev.split-debuginfo=\"packed\""
+            },
+        ]);
+    }
+    args
+}
+
+/// The DWARF file inside `<exe>.dSYM`, if the build made one.
+///
+/// The file is named after the crate (`my_app` for the executable `my-app`), so it is found by
+/// looking in the bundle rather than by guessing the name.
+fn read_dsym(exe: &Path) -> Result<Option<Vec<u8>>, io::Error> {
+    let Some(name) = exe.file_name() else {
+        return Ok(None);
+    };
+    let mut bundle = exe.as_os_str().to_owned();
+    bundle.push(".dSYM");
+    let dir = PathBuf::from(bundle).join("Contents/Resources/DWARF");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let files = entries
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let own = files.iter().find(|f| f.file_name() == Some(name));
+    match (own, files.as_slice()) {
+        (Some(file), _) | (None, [file]) => fs::read(file).map(Some),
+        _ => Ok(None),
+    }
 }

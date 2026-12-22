@@ -204,6 +204,33 @@ struct Report {
     /// Only present with `--duplicates`.
     #[serde(skip_serializing_if = "Option::is_none")]
     duplicates: Option<Vec<DuplicateRow>>,
+    /// Only present with `--by file`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<Files>,
+}
+
+#[derive(Serialize)]
+struct Files {
+    /// Set when paths deeper than this many components are folded into their directory.
+    depth: Option<usize>,
+    /// Largest first.
+    rows: Vec<FileRow>,
+    /// What `rows` leaves out because of `--top`.
+    omitted: OmittedFiles,
+    /// Symbols without line information; `rows`, `omitted` and this sum to the symbol bytes.
+    no_line_info_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct FileRow {
+    path: String,
+    bytes: u64,
+}
+
+#[derive(Serialize)]
+struct OmittedFiles {
+    files: usize,
+    bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -273,6 +300,24 @@ pub fn report_with(
                     bytes: *bytes,
                 })
                 .collect(),
+        }),
+        files: detail.files.as_ref().map(|files| {
+            let (shown, omitted_files, omitted_bytes) = files.split_top(top);
+            Files {
+                depth: files.depth,
+                rows: shown
+                    .iter()
+                    .map(|(path, bytes)| FileRow {
+                        path: path.clone(),
+                        bytes: *bytes,
+                    })
+                    .collect(),
+                omitted: OmittedFiles {
+                    files: omitted_files,
+                    bytes: omitted_bytes,
+                },
+                no_line_info_bytes: files.no_line_info,
+            }
         }),
         duplicates: detail.duplicates.as_ref().map(|found| {
             found
@@ -573,6 +618,7 @@ mod tests {
                 instances: 3,
                 bytes: 300,
             }]),
+            files: None,
         };
 
         let plain = parsed(&report(&result, 5).unwrap());
@@ -586,6 +632,40 @@ mod tests {
         assert_eq!(
             detailed["duplicates"],
             json!([{"function": "core::ptr::drop_glue", "instances": 3, "bytes": 300}])
+        );
+    }
+
+    #[test]
+    fn report_json_has_files_only_when_asked_and_accounts_for_every_byte() {
+        use crate::lines::FileSizes;
+
+        let graph = parse("0app v1.0.0\n1dep v2.0.0\n").unwrap();
+        let result = breakdown(&graph, &two_units(), Some(&BTreeMap::new())).unwrap();
+        let detail = Detail {
+            files: Some(FileSizes {
+                depth: Some(2),
+                rows: vec![
+                    ("src/big.rs".to_owned(), 900),
+                    ("src/a/".to_owned(), 60),
+                    ("lib.rs".to_owned(), 40),
+                ],
+                no_line_info: 7,
+            }),
+            ..Detail::default()
+        };
+
+        let plain = parsed(&report(&result, 5).unwrap());
+        let detailed = parsed(&report_with(&result, 1, &detail).unwrap());
+
+        assert!(plain.get("files").is_none());
+        assert_eq!(
+            detailed["files"],
+            json!({
+                "depth": 2,
+                "rows": [{"path": "src/big.rs", "bytes": 900}],
+                "omitted": {"files": 2, "bytes": 100},
+                "no_line_info_bytes": 7
+            })
         );
     }
 }

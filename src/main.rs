@@ -4,12 +4,15 @@ use std::process::ExitCode;
 
 use cargo_bonsai::ablate::{self, AblateOptions};
 use cargo_bonsai::breakdown::{self, breakdown};
+use cargo_bonsai::cargo_args::BuildSelection;
 use cargo_bonsai::cargo_build::{self, TimeOptions};
+use cargo_bonsai::cargo_metadata;
 use cargo_bonsai::cargo_tree::{self, TreeOptions};
 use cargo_bonsai::cargo_why::{self, WhyOptions};
 use cargo_bonsai::dep_graph;
 use cargo_bonsai::detail::Detail;
 use cargo_bonsai::json;
+use cargo_bonsai::lines;
 use cargo_bonsai::symbols;
 use cargo_bonsai::text;
 use cargo_bonsai::timings;
@@ -67,9 +70,11 @@ enum Command {
         /// Also break the binary size down by module instead of by crate only
         #[arg(long, value_enum, default_value_t = SizeBy::Crate)]
         by: SizeBy,
-        /// Path segments that make up a module with `--by module` (e.g. 2 = `core::fmt`)
-        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
-        depth: u8,
+        /// With `--by module`, the path segments that make up a module (default 2, e.g.
+        /// `core::fmt`); with `--by file`, fold paths deeper than this many components into
+        /// their directory (default: list every file)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
+        depth: Option<u8>,
         /// Also list generic functions instantiated several times, by total size
         #[arg(long)]
         duplicates: bool,
@@ -97,6 +102,8 @@ enum SizeBy {
     Crate,
     /// Also list the biggest modules, e.g. `core::fmt`; useful with few or no dependencies
     Module,
+    /// List the biggest source files, from DWARF line tables (a rebuild with line info)
+    File,
 }
 
 /// What a command produced, before it is rendered as text or JSON.
@@ -139,18 +146,40 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             // Cheap checks first: a workspace without `-p` should fail before a full build.
             let graph = dep_graph::parse(&cargo_tree::run_forward(&options.build, false)?)?;
             breakdown::single_root(&graph)?;
-            let built = cargo_build::run_for_report(&options, bin.as_deref())?;
+            let by_file = matches!(by, SizeBy::File);
+            let roots = if by_file {
+                source_roots(&options.build)?
+            } else {
+                Vec::new()
+            };
+            let built = if by_file {
+                cargo_build::run_for_report_with_lines(&options, bin.as_deref())?
+            } else {
+                cargo_build::run_for_report(&options, bin.as_deref())?
+            };
             let timings = timings::parse(&built.timings_html)?;
             let sizes = built
                 .binary
                 .as_deref()
                 .map(symbols::sizes_by_crate)
                 .transpose()?;
-            let module_depth = matches!(by, SizeBy::Module).then_some(usize::from(depth));
+            let module_depth =
+                matches!(by, SizeBy::Module).then(|| usize::from(depth.unwrap_or(2)));
             let detail = match built.binary.as_deref() {
-                Some(binary) => Detail::of(binary, module_depth, duplicates)?,
-                None if module_depth.is_some() || duplicates => {
-                    return Err("`--by module` and `--duplicates` need a binary to size, but this package builds none".into());
+                Some(binary) => {
+                    let mut detail = Detail::of(binary, module_depth, duplicates)?;
+                    if by_file {
+                        detail.files = Some(lines::sizes_by_file(
+                            binary,
+                            built.debug.as_deref(),
+                            &roots,
+                            depth.map(usize::from),
+                        )?);
+                    }
+                    detail
+                }
+                None if module_depth.is_some() || by_file || duplicates => {
+                    return Err("`--by module`, `--by file` and `--duplicates` need a binary to size, but this package builds none".into());
                 }
                 None => Detail::default(),
             };
@@ -174,6 +203,20 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             Ok(Outcome::Why(why_live::parse(&report)?))
         }
     }
+}
+
+/// Directories that source paths are shown relative to: the workspace root, both as cargo
+/// reports it and with symlinks resolved (DWARF records whichever rustc was given).
+fn source_roots(build: &BuildSelection) -> Result<Vec<String>, Box<dyn Error>> {
+    let root = cargo_metadata::workspace_root(build)?;
+    let mut roots = vec![root.clone()];
+    if let Ok(real) = std::fs::canonicalize(&root) {
+        let real = real.to_string_lossy().into_owned();
+        if real != root {
+            roots.push(real);
+        }
+    }
+    Ok(roots)
 }
 
 fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error> {

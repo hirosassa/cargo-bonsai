@@ -10,6 +10,7 @@ pub mod cost;
 pub mod dep_graph;
 pub mod detail;
 pub mod json;
+pub mod lines;
 pub mod symbols;
 pub mod text;
 pub mod timings;
