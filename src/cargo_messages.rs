@@ -37,6 +37,7 @@ struct Line {
     package_id: Option<String>,
     target: Option<Target>,
     executable: Option<PathBuf>,
+    features: Option<Vec<String>>,
     message: Option<Diagnostic>,
 }
 
@@ -84,6 +85,56 @@ pub fn binary(output: &str, bin: Option<&str>) -> Result<Binary, Error> {
                 .join(", "),
         )),
     }
+}
+
+/// One compilation unit the build used, whether it was compiled just now or found fresh.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BuiltUnit {
+    pub name: String,
+    pub version: String,
+    /// Sorted, so equal feature sets compare equal.
+    pub features: Vec<String>,
+}
+
+/// Splits a cargo package id into name and version.
+///
+/// Cargo writes `<source>#<name>@<version>`, or `<source>#<version>` when the name is the
+/// last segment of the source path; older cargo wrote `<name> <version> (<source>)`.
+fn name_and_version(package_id: &str) -> Option<(String, String)> {
+    if let Some((source, fragment)) = package_id.split_once('#') {
+        if let Some((name, version)) = fragment.split_once('@') {
+            return Some((name.to_owned(), version.to_owned()));
+        }
+        let name = source.trim_end_matches('/').rsplit('/').next()?;
+        return Some((name.to_owned(), fragment.to_owned()));
+    }
+    let mut words = package_id.split_whitespace();
+    Some((words.next()?.to_owned(), words.next()?.to_owned()))
+}
+
+/// Every unit a `--message-format json` build reported, fresh ones included.
+///
+/// `cargo build --timings` lists only the units that were recompiled, so with a target
+/// directory shared between builds this is the only way to see what a build consisted of.
+#[must_use]
+pub fn built_units(output: &str) -> Vec<BuiltUnit> {
+    let mut units: Vec<BuiltUnit> = lines(output)
+        .filter(|l| l.reason == "compiler-artifact")
+        .filter_map(|l| {
+            let (name, version) = name_and_version(&l.package_id?)?;
+            let mut features = l.features.unwrap_or_default();
+            features.sort();
+            features.dedup();
+            Some(BuiltUnit {
+                name,
+                version,
+                features,
+            })
+        })
+        .collect();
+    units.sort();
+    units.dedup();
+    units
 }
 
 /// The linker's output as rustc reports it (`linker stderr: ...` / `linker stdout: ...`),
@@ -164,6 +215,58 @@ mod tests {
             binary(&format!("{APP}\n"), Some("other")).unwrap_err(),
             Error::NoBinary
         );
+    }
+
+    #[test]
+    fn built_units_include_fresh_ones_with_sorted_features() {
+        let output = concat!(
+            r#"{"reason":"compiler-artifact","package_id":"path+file:///t/dep#0.1.0","target":{"name":"dep","kind":["lib"]},"features":[],"fresh":true}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","package_id":"registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0","target":{"name":"serde","kind":["lib"]},"features":["std","derive"],"fresh":false}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","package_id":"path+file:///t/app#my-app@0.1.0","target":{"name":"my_app","kind":["bin"]},"features":["b","a","a"]}"#,
+            "\n",
+            r#"{"reason":"build-finished","success":true}"#,
+            "\n",
+        );
+
+        let units = built_units(output);
+
+        let shown: Vec<String> = units
+            .iter()
+            .map(|u| format!("{} {} {:?}", u.name, u.version, u.features))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "dep 0.1.0 []",
+                r#"my-app 0.1.0 ["a", "b"]"#,
+                r#"serde 1.0.0 ["derive", "std"]"#
+            ]
+        );
+    }
+
+    #[test]
+    fn built_units_read_the_pre_1_77_package_id_form() {
+        let output = r#"{"reason":"compiler-artifact","package_id":"dep 0.2.0 (path+file:///t/dep)","target":{"name":"dep","kind":["lib"]},"features":[]}"#;
+
+        let units = built_units(output);
+
+        assert_eq!(units.len(), 1);
+        assert_eq!(units.first().map(|u| u.name.as_str()), Some("dep"));
+        assert_eq!(units.first().map(|u| u.version.as_str()), Some("0.2.0"));
+    }
+
+    #[test]
+    fn built_units_of_one_package_with_different_features_stay_apart() {
+        let lib = |features: &str| {
+            format!(
+                r#"{{"reason":"compiler-artifact","package_id":"path+file:///t/dep#0.1.0","target":{{"name":"dep","kind":["lib"]}},"features":[{features}]}}"#
+            )
+        };
+        let output = format!("{}\n{}\n{}\n", lib(""), lib(r#""x""#), lib(""));
+
+        assert_eq!(built_units(&output).len(), 2);
     }
 
     #[test]

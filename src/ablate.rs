@@ -1,0 +1,899 @@
+//! The marginal cost of each feature: build once as asked, then once per feature with that
+//! feature removed, and compare.
+//!
+//! Cargo cannot subtract a feature, so a build without one is assembled from the other side:
+//! the package's enabled features are worked out from its `[features]` table, and the build
+//! is `--no-default-features --features <what remains>`. Features of *other* packages are
+//! left to cargo's own resolver.
+
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use crate::cargo_args::{BuildSelection, CargoError, cargo};
+use crate::cargo_build::{self, BuildError, ReportBuild, TimeOptions};
+use crate::cargo_messages::BuiltUnit;
+use crate::cargo_metadata::{self, FeatureMap};
+use crate::symbols;
+use crate::timings::{self, Timings};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("`ablate` examines one package; pass a single -p (got {0})")]
+    SeveralPackages(usize),
+    #[error("`{0}` is not a feature of this package")]
+    UnknownFeature(String),
+    #[error("feature `{0}` is not enabled in the baseline build, so there is nothing to remove")]
+    NotEnabled(String),
+    #[error("the package has no enabled feature to remove")]
+    NothingToRemove,
+    #[error("the baseline build failed: {0}")]
+    Baseline(#[source] BuildError),
+    #[error(transparent)]
+    Metadata(#[from] cargo_metadata::Error),
+    #[error("failed to create a target directory: {0}")]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Timings(#[from] timings::ParseError),
+    #[error(transparent)]
+    Symbols(#[from] symbols::Error),
+    #[error("a size difference does not fit in 64 bits")]
+    Overflow,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct AblateOptions {
+    #[command(flatten)]
+    pub options: TimeOptions,
+    /// Feature to remove, once per feature; default: every enabled feature of the package
+    #[arg(long = "feature", value_name = "FEATURE")]
+    pub feature: Vec<String>,
+    /// Binary to size when the package builds several
+    #[arg(long)]
+    pub bin: Option<String>,
+    /// List the builds that would run, without running them
+    #[arg(long)]
+    pub plan: bool,
+}
+
+/// The features a build with these flags asks for by name: the requested ones and
+/// `default`, or all of them.
+#[must_use]
+pub fn requested_features(map: &FeatureMap, selection: &BuildSelection) -> BTreeSet<String> {
+    if selection.all_features {
+        return map.keys().cloned().collect();
+    }
+    let mut roots: BTreeSet<String> = selection
+        .features
+        .iter()
+        .flat_map(|list| list.split([',', ' ']))
+        .map(str::trim)
+        .filter(|f| map.contains_key(*f))
+        .map(str::to_owned)
+        .collect();
+    if !selection.no_default_features && map.contains_key("default") {
+        roots.insert("default".to_owned());
+    }
+    roots
+}
+
+/// `roots` and every feature of the same package they switch on, transitively.
+///
+/// `dep:x` and `dep/feat` entries enable things elsewhere and are not followed.
+#[must_use]
+pub fn expand(map: &FeatureMap, roots: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut pending: Vec<&String> = roots.iter().collect();
+    let mut enabled = BTreeSet::new();
+    while let Some(next) = pending.pop() {
+        if let Some(enables) = map.get(next) {
+            if enabled.insert(next.clone()) {
+                pending.extend(
+                    enables
+                        .iter()
+                        .filter(|e| !e.starts_with("dep:") && !e.contains('/'))
+                        .filter(|e| map.contains_key(*e)),
+                );
+            }
+        }
+    }
+    enabled
+}
+
+/// One build without a feature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Variant {
+    pub feature: String,
+    /// Enabled features that switch `feature` on, so they cannot stay.
+    pub also_removed: Vec<String>,
+    /// What the build is given with `--no-default-features --features`.
+    pub features: Vec<String>,
+}
+
+/// The builds that remove each of `targets` (every enabled feature when empty).
+///
+/// What a build keeps is what the `roots` that survive switch on, not the whole enabled set:
+/// a feature enabled only by a removed one (an optional dependency, say) goes with it.
+///
+/// # Errors
+/// Fails when a target is not a feature of the package, or is not enabled.
+pub fn variants(
+    map: &FeatureMap,
+    roots: &BTreeSet<String>,
+    targets: &[String],
+) -> Result<Vec<Variant>, Error> {
+    let enabled = expand(map, roots);
+    let targets: Vec<&String> = if targets.is_empty() {
+        enabled.iter().collect()
+    } else {
+        targets.iter().collect()
+    };
+    if targets.is_empty() {
+        return Err(Error::NothingToRemove);
+    }
+    targets
+        .into_iter()
+        .map(|feature| {
+            if !map.contains_key(feature) {
+                return Err(Error::UnknownFeature(feature.clone()));
+            }
+            if !enabled.contains(feature) {
+                return Err(Error::NotEnabled(feature.clone()));
+            }
+            let mut removed: BTreeSet<&String> = BTreeSet::from([feature]);
+            loop {
+                let more: Vec<&String> = enabled
+                    .iter()
+                    .filter(|g| !removed.contains(g))
+                    .filter(|g| {
+                        map.get(*g)
+                            .is_some_and(|enables| enables.iter().any(|e| removed.contains(e)))
+                    })
+                    .collect();
+                if more.is_empty() {
+                    break;
+                }
+                removed.extend(more);
+            }
+            Ok(Variant {
+                feature: feature.clone(),
+                also_removed: removed
+                    .iter()
+                    .filter(|f| **f != feature)
+                    .map(|f| (*f).clone())
+                    .collect(),
+                features: expand(
+                    map,
+                    &roots
+                        .iter()
+                        .filter(|r| !removed.contains(r))
+                        .cloned()
+                        .collect(),
+                )
+                .into_iter()
+                .collect(),
+            })
+        })
+        .collect()
+}
+
+impl Variant {
+    /// The selection that builds without this feature.
+    #[must_use]
+    pub fn selection(&self, base: &BuildSelection) -> BuildSelection {
+        BuildSelection {
+            features: (!self.features.is_empty()).then(|| self.features.join(",")),
+            no_default_features: true,
+            all_features: false,
+            ..base.clone()
+        }
+    }
+}
+
+/// The cargo command line of a build, for `--plan`.
+fn command_line(selection: &BuildSelection, options: &TimeOptions, bin: Option<&str>) -> String {
+    let mut cmd = cargo();
+    cmd.args(["build", "--timings"]);
+    if let Some(bin) = bin {
+        cmd.args(["--bin", bin]);
+    }
+    if options.release {
+        cmd.arg("--release");
+    }
+    selection.apply(&mut cmd);
+    std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .map(|a| a.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlannedBuild {
+    /// `None` for the baseline.
+    pub feature: Option<String>,
+    pub also_removed: Vec<String>,
+    pub command: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub package: String,
+    pub builds: Vec<PlannedBuild>,
+}
+
+struct Prepared {
+    package: String,
+    baseline: BuildSelection,
+    variants: Vec<Variant>,
+}
+
+fn prepare(options: &AblateOptions) -> Result<Prepared, Error> {
+    let build = &options.options.build;
+    if build.package.len() > 1 {
+        return Err(Error::SeveralPackages(build.package.len()));
+    }
+    let own = cargo_metadata::own_features(build)?;
+    let roots = requested_features(&own.features, build);
+    Ok(Prepared {
+        package: own.package,
+        baseline: build.clone(),
+        variants: variants(&own.features, &roots, &options.feature)?,
+    })
+}
+
+/// The builds `run` would perform, without performing them.
+///
+/// # Errors
+/// Fails when the package or its features cannot be worked out.
+pub fn plan(options: &AblateOptions) -> Result<Plan, Error> {
+    let prepared = prepare(options)?;
+    let line = |selection: &BuildSelection| {
+        command_line(selection, &options.options, options.bin.as_deref())
+    };
+    let mut builds = vec![PlannedBuild {
+        feature: None,
+        also_removed: Vec::new(),
+        command: line(&prepared.baseline),
+    }];
+    builds.extend(prepared.variants.iter().map(|v| PlannedBuild {
+        feature: Some(v.feature.clone()),
+        also_removed: v.also_removed.clone(),
+        command: line(&v.selection(&prepared.baseline)),
+    }));
+    Ok(Plan {
+        package: prepared.package,
+        builds,
+    })
+}
+
+/// What one build produced, ready to be compared.
+#[derive(Debug)]
+pub struct Measurement {
+    /// Size of the linked binary; `None` when the package builds none.
+    pub binary_bytes: Option<u64>,
+    pub crate_sizes: Option<BTreeMap<String, u64>>,
+    pub timings: Timings,
+    pub units: Vec<BuiltUnit>,
+}
+
+fn measure(built: &ReportBuild) -> Result<Measurement, Error> {
+    Ok(Measurement {
+        binary_bytes: built
+            .binary
+            .as_deref()
+            .map(|bytes| u64::try_from(bytes.len()).map_err(|_| Error::Overflow))
+            .transpose()?,
+        crate_sizes: built
+            .binary
+            .as_deref()
+            .map(symbols::sizes_by_crate)
+            .transpose()?,
+        timings: timings::parse(&built.timings_html)?,
+        units: built.units.clone(),
+    })
+}
+
+/// What removing a feature changed.
+#[derive(Debug, PartialEq)]
+pub struct Delta {
+    /// Binary size saved; `None` when there is no binary.
+    pub bytes: Option<i64>,
+    /// Wall-clock seconds saved: the units that disappeared, plus the package's own
+    /// recompile difference. An estimate from one measurement.
+    pub seconds: f64,
+    /// Packages that are in the baseline build but not in this one.
+    pub removed_crates: Vec<String>,
+    /// Per-crate size saved, largest first; crates whose size did not change are left out.
+    pub crate_bytes: Vec<(String, i64)>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Built(Delta),
+    /// The first line of the compiler's error.
+    Failed(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Row {
+    pub feature: String,
+    pub also_removed: Vec<String>,
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Ablation {
+    pub package: String,
+    /// Binary size of the baseline build; `None` when there is no binary.
+    pub baseline_bytes: Option<u64>,
+    /// Rows by size saved, largest first; failed builds last.
+    pub rows: Vec<Row>,
+}
+
+type UnitKey<'a> = (&'a str, &'a str, &'a [String]);
+
+fn unit_seconds(timings: &Timings) -> BTreeMap<(&str, &str, Vec<String>), f64> {
+    let mut seconds = BTreeMap::new();
+    for unit in &timings.units {
+        let mut features = unit.features.clone();
+        features.sort();
+        features.dedup();
+        *seconds
+            .entry((unit.name.as_str(), unit.version.as_str(), features))
+            .or_insert(0.0) += unit.duration;
+    }
+    seconds
+}
+
+fn signed_diff(base: u64, without: u64) -> Result<i64, Error> {
+    let to_signed = |n: u64| i64::try_from(n).map_err(|_| Error::Overflow);
+    to_signed(base)?
+        .checked_sub(to_signed(without)?)
+        .ok_or(Error::Overflow)
+}
+
+/// Compares the baseline with a build that has a feature removed.
+///
+/// # Errors
+/// Fails when a size difference overflows.
+pub fn compare(root: &str, base: &Measurement, without: &Measurement) -> Result<Delta, Error> {
+    let in_base: BTreeSet<UnitKey<'_>> = base
+        .units
+        .iter()
+        .map(|u| (u.name.as_str(), u.version.as_str(), u.features.as_slice()))
+        .collect();
+    let in_without: BTreeSet<UnitKey<'_>> = without
+        .units
+        .iter()
+        .map(|u| (u.name.as_str(), u.version.as_str(), u.features.as_slice()))
+        .collect();
+    let base_seconds = unit_seconds(&base.timings);
+    let without_seconds = unit_seconds(&without.timings);
+    let seconds_of = |all: &BTreeMap<(&str, &str, Vec<String>), f64>,
+                      (name, version, features): UnitKey<'_>| {
+        all.get(&(name, version, features.to_vec()))
+            .copied()
+            .unwrap_or(0.0)
+    };
+
+    // Units that vanished save their baseline time; units that appeared (a dependency
+    // recompiled with other features) cost what they took in this build.
+    let vanished: f64 = in_base
+        .difference(&in_without)
+        .filter(|(name, ..)| *name != root)
+        .map(|key| seconds_of(&base_seconds, *key))
+        .sum();
+    let appeared: f64 = in_without
+        .difference(&in_base)
+        .filter(|(name, ..)| *name != root)
+        .map(|key| seconds_of(&without_seconds, *key))
+        .sum();
+    let own = |all: &BTreeMap<(&str, &str, Vec<String>), f64>| -> f64 {
+        all.iter()
+            .filter(|((name, ..), _)| *name == root)
+            .map(|(_, s)| *s)
+            .sum()
+    };
+    let seconds = vanished - appeared + (own(&base_seconds) - own(&without_seconds));
+
+    let packages = |units: &BTreeSet<UnitKey<'_>>| -> BTreeSet<(String, String)> {
+        units
+            .iter()
+            .filter(|(name, ..)| *name != root)
+            .map(|(name, version, _)| ((*name).to_owned(), (*version).to_owned()))
+            .collect()
+    };
+    let kept = packages(&in_without);
+    let removed_crates = packages(&in_base)
+        .difference(&kept)
+        .map(|(name, version)| format!("{name} v{version}"))
+        .collect();
+
+    let bytes = match (base.binary_bytes, without.binary_bytes) {
+        (Some(before), Some(after)) => Some(signed_diff(before, after)?),
+        _ => None,
+    };
+    let mut crate_bytes = Vec::new();
+    if let (Some(before), Some(after)) = (&base.crate_sizes, &without.crate_sizes) {
+        let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+        for name in names {
+            let diff = signed_diff(
+                before.get(name).copied().unwrap_or(0),
+                after.get(name).copied().unwrap_or(0),
+            )?;
+            if diff != 0 {
+                crate_bytes.push((name.clone(), diff));
+            }
+        }
+        crate_bytes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    }
+    Ok(Delta {
+        bytes,
+        seconds,
+        removed_crates,
+        crate_bytes,
+    })
+}
+
+fn sort_rows(rows: &mut [Row]) {
+    let key = |row: &Row| match &row.outcome {
+        Outcome::Built(delta) => Some((delta.bytes, delta.seconds)),
+        Outcome::Failed(_) => None,
+    };
+    rows.sort_by(|a, b| match (key(a), key(b)) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some((bytes_a, secs_a)), Some((bytes_b, secs_b))) => bytes_b
+            .cmp(&bytes_a)
+            .then_with(|| secs_b.total_cmp(&secs_a)),
+    });
+}
+
+fn first_line(error: &BuildError) -> String {
+    let text = match error {
+        BuildError::Cargo(CargoError::Failed { detail, .. }) => detail.clone(),
+        other => other.to_string(),
+    };
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("unknown error")
+        .to_owned()
+}
+
+/// Builds the baseline and every variant, one after the other, into one shared target
+/// directory, and compares them. `progress` is told what is about to be built.
+///
+/// A variant that does not compile becomes a failed row; the baseline failing is an error.
+///
+/// # Errors
+/// Fails when the baseline cannot be built or measured, or the features cannot be worked out.
+pub fn run(options: &AblateOptions, progress: &mut dyn FnMut(&str)) -> Result<Ablation, Error> {
+    let prepared = prepare(options)?;
+    let target_dir = tempfile::tempdir()?;
+    let bin = options.bin.as_deref();
+    let build_in = |dir: &Path, selection: &BuildSelection| {
+        let with = TimeOptions {
+            build: selection.clone(),
+            release: options.options.release,
+            jobs: options.options.jobs,
+        };
+        cargo_build::run_for_report_in(dir, &with, bin)
+    };
+
+    progress(&format!(
+        "baseline (1/{})",
+        prepared.variants.len().saturating_add(1)
+    ));
+    let baseline =
+        measure(&build_in(target_dir.path(), &prepared.baseline).map_err(Error::Baseline)?)?;
+
+    let mut rows = Vec::new();
+    let mut seen: BTreeMap<Vec<String>, Result<Measurement, String>> = BTreeMap::new();
+    for (i, variant) in prepared.variants.iter().enumerate() {
+        progress(&format!(
+            "without `{}` ({}/{})",
+            variant.feature,
+            i.saturating_add(2),
+            prepared.variants.len().saturating_add(1)
+        ));
+        // Two features can leave the same remainder (`std` and the `default` that enables it).
+        // The second build would be all cache hits and measure nothing, so reuse the first.
+        let result = match seen.entry(variant.features.clone()) {
+            Entry::Occupied(done) => done.into_mut(),
+            Entry::Vacant(slot) => slot.insert(
+                match build_in(target_dir.path(), &variant.selection(&prepared.baseline)) {
+                    Ok(built) => Ok(measure(&built)?),
+                    Err(error) => Err(first_line(&error)),
+                },
+            ),
+        };
+        let outcome = match result {
+            Ok(without) => Outcome::Built(compare(&prepared.package, &baseline, without)?),
+            Err(error) => Outcome::Failed(error.clone()),
+        };
+        rows.push(Row {
+            feature: variant.feature.clone(),
+            also_removed: variant.also_removed.clone(),
+            outcome,
+        });
+    }
+    sort_rows(&mut rows);
+    Ok(Ablation {
+        package: prepared.package,
+        baseline_bytes: baseline.binary_bytes,
+        rows,
+    })
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test code")]
+mod tests {
+    use super::*;
+    use crate::test_support::timings_of;
+
+    fn map(entries: &[(&str, &[&str])]) -> FeatureMap {
+        entries
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.iter().map(|s| (*s).to_owned()).collect()))
+            .collect()
+    }
+
+    fn selection(features: Option<&str>, no_default: bool, all: bool) -> BuildSelection {
+        BuildSelection {
+            manifest_path: None,
+            package: Vec::new(),
+            features: features.map(str::to_owned),
+            no_default_features: no_default,
+            all_features: all,
+            target: None,
+            resolution: crate::cargo_args::ResolutionFlags {
+                locked: false,
+                offline: false,
+            },
+        }
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn enabled(map: &FeatureMap, selection: &BuildSelection) -> BTreeSet<String> {
+        expand(map, &requested_features(map, selection))
+    }
+
+    fn sample() -> FeatureMap {
+        map(&[
+            ("default", &["std"]),
+            ("std", &["alloc"]),
+            ("alloc", &[]),
+            ("net", &["dep:tokio", "tokio/net"]),
+            ("full", &["net", "std"]),
+            ("tokio", &["dep:tokio"]),
+        ])
+    }
+
+    #[test]
+    fn default_features_are_expanded_transitively() {
+        let enabled = enabled(&sample(), &selection(None, false, false));
+
+        assert_eq!(enabled, set(&["default", "std", "alloc"]));
+    }
+
+    #[test]
+    fn requested_features_add_to_the_defaults_and_unknown_ones_are_ignored() {
+        let enabled = enabled(
+            &sample(),
+            &selection(Some("full, bogus other/x"), false, false),
+        );
+
+        assert_eq!(enabled, set(&["default", "std", "alloc", "full", "net"]));
+    }
+
+    #[test]
+    fn no_default_features_drops_the_defaults() {
+        let enabled = enabled(&sample(), &selection(Some("alloc"), true, false));
+
+        assert_eq!(enabled, set(&["alloc"]));
+    }
+
+    #[test]
+    fn all_features_enables_every_own_feature() {
+        let enabled = enabled(&sample(), &selection(None, false, true));
+
+        assert_eq!(enabled.len(), 6);
+    }
+
+    #[test]
+    fn dependency_entries_are_not_followed() {
+        // `net` points at `dep:tokio` and `tokio/net`; neither enables the own feature `tokio`.
+        let enabled = enabled(&sample(), &selection(Some("net"), true, false));
+
+        assert_eq!(enabled, set(&["net"]));
+    }
+
+    #[test]
+    fn removing_a_feature_also_removes_those_that_enable_it() {
+        let map = sample();
+        let roots = set(&["default"]);
+
+        let built = variants(&map, &roots, &["std".to_owned()]).unwrap();
+
+        assert_eq!(
+            built,
+            [Variant {
+                feature: "std".to_owned(),
+                also_removed: vec!["default".to_owned()],
+                // `alloc` was on only because `std` enabled it.
+                features: Vec::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn removal_follows_chains_of_enabling_features() {
+        let map = sample();
+        let roots = set(&["default"]);
+
+        let built = variants(&map, &roots, &["alloc".to_owned()]).unwrap();
+
+        let only = built.first().unwrap();
+        assert_eq!(only.also_removed, ["default", "std"]);
+        assert_eq!(only.features, Vec::<String>::new());
+    }
+
+    #[test]
+    fn without_targets_every_enabled_feature_is_removed_once() {
+        let map = sample();
+        let roots = set(&["default"]);
+
+        let built = variants(&map, &roots, &[]).unwrap();
+
+        let names: Vec<&str> = built.iter().map(|v| v.feature.as_str()).collect();
+        assert_eq!(names, ["alloc", "default", "std"]);
+    }
+
+    #[test]
+    fn a_leaf_feature_removal_leaves_the_rest_in_place() {
+        let map = sample();
+        let roots = set(&["default", "net"]);
+
+        let built = variants(&map, &roots, &["net".to_owned()]).unwrap();
+
+        let only = built.first().unwrap();
+        assert_eq!(only.also_removed, Vec::<String>::new());
+        assert_eq!(only.features, ["alloc", "default", "std"]);
+    }
+
+    #[test]
+    fn a_feature_enabled_only_by_the_removed_one_goes_with_it() {
+        // `extra` switches on the implicit optional-dependency feature `dep`.
+        let map = map(&[
+            ("default", &["std"]),
+            ("std", &[]),
+            ("extra", &["dep"]),
+            ("dep", &["dep:dep"]),
+        ]);
+        let roots = set(&["default", "extra"]);
+
+        let built = variants(&map, &roots, &["extra".to_owned()]).unwrap();
+
+        let only = built.first().unwrap();
+        assert_eq!(only.features, ["default", "std"]);
+    }
+
+    #[test]
+    fn a_feature_another_root_also_enables_stays() {
+        let map = map(&[("a", &["shared"]), ("b", &["shared"]), ("shared", &[])]);
+        let roots = set(&["a", "b"]);
+
+        let built = variants(&map, &roots, &["a".to_owned()]).unwrap();
+
+        assert_eq!(built.first().unwrap().features, ["b", "shared"]);
+    }
+
+    #[test]
+    fn unknown_and_disabled_targets_are_rejected() {
+        let map = sample();
+        let roots = set(&["default"]);
+
+        assert!(matches!(
+            variants(&map, &roots, &["nope".to_owned()]).unwrap_err(),
+            Error::UnknownFeature(f) if f == "nope"
+        ));
+        assert!(matches!(
+            variants(&map, &roots, &["net".to_owned()]).unwrap_err(),
+            Error::NotEnabled(f) if f == "net"
+        ));
+        assert!(matches!(
+            variants(&map, &BTreeSet::new(), &[]).unwrap_err(),
+            Error::NothingToRemove
+        ));
+    }
+
+    #[test]
+    fn a_variant_selection_replaces_the_feature_flags() {
+        let base = selection(Some("full"), false, true);
+        let variant = Variant {
+            feature: "net".to_owned(),
+            also_removed: Vec::new(),
+            features: vec!["a".to_owned(), "b".to_owned()],
+        };
+
+        let chosen = variant.selection(&base);
+
+        assert_eq!(chosen.features.as_deref(), Some("a,b"));
+        assert!(chosen.no_default_features);
+        assert!(!chosen.all_features);
+    }
+
+    #[test]
+    fn an_empty_variant_passes_no_features_flag_at_all() {
+        let variant = Variant {
+            feature: "x".to_owned(),
+            also_removed: Vec::new(),
+            features: Vec::new(),
+        };
+
+        let chosen = variant.selection(&selection(Some("x"), false, false));
+
+        assert_eq!(chosen.features, None);
+        assert!(chosen.no_default_features);
+    }
+
+    fn unit_json(i: usize, name: &str, features: &str, duration: f64) -> String {
+        format!(
+            r#"{{"i":{i},"name":"{name}","version":"1.0.0","mode":"todo","target":"","features":[{features}],"start":0.0,"duration":{duration},"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null}}"#
+        )
+    }
+
+    fn built(name: &str, features: &[&str]) -> BuiltUnit {
+        BuiltUnit {
+            name: name.to_owned(),
+            version: "1.0.0".to_owned(),
+            features: features.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn sizes(entries: &[(&str, u64)]) -> BTreeMap<String, u64> {
+        entries.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect()
+    }
+
+    #[test]
+    fn a_vanished_crate_saves_its_time_and_the_root_its_recompile_difference() {
+        let base = Measurement {
+            binary_bytes: Some(1000),
+            crate_sizes: Some(sizes(&[("app", 100), ("dep", 40)])),
+            timings: timings_of(&format!(
+                "{},{}",
+                unit_json(0, "app", r#""x""#, 1.0),
+                unit_json(1, "dep", "", 3.0)
+            )),
+            units: vec![built("app", &["x"]), built("dep", &[])],
+        };
+        let without = Measurement {
+            binary_bytes: Some(950),
+            crate_sizes: Some(sizes(&[("app", 90)])),
+            timings: timings_of(&unit_json(0, "app", "", 0.75)),
+            units: vec![built("app", &[])],
+        };
+
+        let delta = compare("app", &base, &without).unwrap();
+
+        assert_eq!(delta.bytes, Some(50));
+        assert!((delta.seconds - 3.25).abs() < 1e-9, "{}", delta.seconds);
+        assert_eq!(delta.removed_crates, ["dep v1.0.0"]);
+        assert_eq!(
+            delta.crate_bytes,
+            [("dep".to_owned(), 40), ("app".to_owned(), 10)]
+        );
+    }
+
+    #[test]
+    fn a_fresh_dependency_is_not_a_removed_one() {
+        // `dep` is cached in the second build: absent from its timings, present in its units.
+        let base = Measurement {
+            binary_bytes: None,
+            crate_sizes: None,
+            timings: timings_of(&format!(
+                "{},{}",
+                unit_json(0, "app", "", 1.0),
+                unit_json(1, "dep", "", 3.0)
+            )),
+            units: vec![built("app", &[]), built("dep", &[])],
+        };
+        let without = Measurement {
+            binary_bytes: None,
+            crate_sizes: None,
+            timings: timings_of(&unit_json(0, "app", "", 1.0)),
+            units: vec![built("app", &[]), built("dep", &[])],
+        };
+
+        let delta = compare("app", &base, &without).unwrap();
+
+        assert_eq!(delta.removed_crates, Vec::<String>::new());
+        assert!(delta.seconds.abs() < 1e-9, "{}", delta.seconds);
+        assert_eq!(delta.bytes, None);
+    }
+
+    #[test]
+    fn a_dependency_rebuilt_with_fewer_features_saves_only_the_difference() {
+        let base = Measurement {
+            binary_bytes: None,
+            crate_sizes: None,
+            timings: timings_of(&format!(
+                "{},{}",
+                unit_json(0, "app", "", 1.0),
+                unit_json(1, "dep", r#""big""#, 5.0)
+            )),
+            units: vec![built("app", &[]), built("dep", &["big"])],
+        };
+        let without = Measurement {
+            binary_bytes: None,
+            crate_sizes: None,
+            timings: timings_of(&format!(
+                "{},{}",
+                unit_json(0, "app", "", 1.0),
+                unit_json(1, "dep", "", 2.0)
+            )),
+            units: vec![built("app", &[]), built("dep", &[])],
+        };
+
+        let delta = compare("app", &base, &without).unwrap();
+
+        assert!((delta.seconds - 3.0).abs() < 1e-9, "{}", delta.seconds);
+        assert!(delta.removed_crates.is_empty(), "the crate itself remains");
+    }
+
+    fn row(feature: &str, bytes: Option<i64>, seconds: f64) -> Row {
+        Row {
+            feature: feature.to_owned(),
+            also_removed: Vec::new(),
+            outcome: Outcome::Built(Delta {
+                bytes,
+                seconds,
+                removed_crates: Vec::new(),
+                crate_bytes: Vec::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn rows_are_ordered_by_size_saved_with_failures_last() {
+        let mut rows = vec![
+            Row {
+                feature: "broken".to_owned(),
+                also_removed: Vec::new(),
+                outcome: Outcome::Failed("error".to_owned()),
+            },
+            row("small", Some(10), 9.0),
+            row("big", Some(500), 1.0),
+            row("tie-slow", Some(10), 12.0),
+        ];
+
+        sort_rows(&mut rows);
+
+        let order: Vec<&str> = rows.iter().map(|r| r.feature.as_str()).collect();
+        assert_eq!(order, ["big", "tie-slow", "small", "broken"]);
+    }
+
+    #[test]
+    fn rows_without_sizes_are_ordered_by_time() {
+        let mut rows = vec![row("fast", None, 1.0), row("slow", None, 4.0)];
+
+        sort_rows(&mut rows);
+
+        assert_eq!(rows.first().map(|r| r.feature.as_str()), Some("slow"));
+    }
+
+    #[test]
+    fn a_failure_is_summarised_by_the_first_line_of_the_error() {
+        let error = BuildError::Cargo(CargoError::Failed {
+            what: "cargo build",
+            detail: "\nerror[E0425]: cannot find value `x`\n  --> src/lib.rs:1:1".to_owned(),
+        });
+
+        assert_eq!(first_line(&error), "error[E0425]: cannot find value `x`");
+    }
+}

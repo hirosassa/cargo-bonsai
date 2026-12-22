@@ -8,6 +8,7 @@ cargo bonsai features <crate> <feature>   why is this feature enabled?
 cargo bonsai time                         which crates take the longest to compile?
 cargo bonsai report                       what does each direct dependency cost?
 cargo bonsai why <symbol>                 what keeps this symbol in the binary?
+cargo bonsai ablate -p <crate>            what does each feature of a crate cost?
 ```
 
 Rust has no tree shaking of the kind JavaScript bundlers do: a dependency you merely
@@ -21,6 +22,8 @@ everywhere. `cargo-bonsai` answers the questions that come before pruning:
 - **Which dependency should I drop first?** `report` attributes time and size to each
   direct dependency, counting only what removing it would actually save.
 - **Why is this function still in my binary?** `why` asks the linker.
+- **What does this feature of mine cost?** `ablate` rebuilds without it and measures the
+  difference, which also works when there are few or no dependencies to blame.
 
 ## Install
 
@@ -124,6 +127,39 @@ handlebars::helpers::helper_extras::AND_HELPER  [handlebars]
 relinks with the linker's "why is this live" option (`-why_live` on macOS, lld's
 `--why-live` on Linux) and prints the shortest reference chain. If the query matches
 several symbols they are listed so you can narrow it down.
+
+## `ablate`: what does each feature cost?
+
+```
+$ cargo bonsai ablate -p mycrate --release
+feature  removed with  size saved  time saved  crates gone
+tls      -               412.3 KiB      14.20s            9
+json     -                88.0 KiB       2.10s            2
+default  -                 0 B          0.00s            0
+std      default           3.1 KiB      0.35s            0
+```
+
+`ablate` builds once as you asked (the baseline), then once per feature with that feature
+removed, one after the other, and reports baseline minus each. By default every enabled
+feature of the package is tried; `--feature X` (repeatable) limits it, and `--plan` lists
+the builds (`N + 1` of them) without running any. Progress goes to stderr.
+
+Cargo cannot subtract a feature, so a build without one is assembled from the package's
+`[features]` table: `default` and `--features` are expanded to the enabled set, and the
+build is `--no-default-features --features <what remains>`. A feature that switches the
+removed one on has to go too (removing `std` from `default = ["std"]` removes `default`);
+those are listed under *removed with*. A feature that no longer compiles without the
+other shows up as `build failed (<first error line>)` and the run goes on.
+
+All builds share one temporary target directory, so cargo only recompiles what a feature
+changed. Time is therefore the wall-clock time of the units that disappeared plus the
+package's own recompile difference, from a single measurement: a rough guide, and noisy
+for small crates. Size is the whole linked binary; `--json` also lists the size change per
+crate. Needs a single `-p`; sizes need a binary target (`--bin` to choose one).
+
+Out of scope for now: switching features of dependencies that are written into the
+dependency declaration itself (that would mean rewriting `Cargo.toml`), several packages
+at once, and workspace-wide feature unification.
 
 ## JSON output
 

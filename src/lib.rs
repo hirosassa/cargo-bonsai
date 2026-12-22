@@ -1,7 +1,9 @@
+pub mod ablate;
 pub mod breakdown;
 pub mod cargo_args;
 pub mod cargo_build;
 pub mod cargo_messages;
+pub mod cargo_metadata;
 pub mod cargo_tree;
 pub mod cargo_why;
 pub mod cost;
