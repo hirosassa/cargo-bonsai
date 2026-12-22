@@ -123,6 +123,26 @@ fn a_feature_named_like_its_optional_dependency_is_explained() {
 }
 
 #[test]
+fn colored_cargo_output_does_not_break_parsing() {
+    let dir = app_and_dep(
+        "\n[features]\ndefault = []\nfull = [\"rt\"]\nrt = []\n",
+        "\n[dependencies]\ndep = { path = \"../dep\", default-features = false, features = [\"full\"] }\n",
+        "0.1.0",
+    );
+
+    let out = bonsai()
+        .env("CARGO_TERM_COLOR", "always")
+        .args(["features", "dep", "rt", "--manifest-path"])
+        .arg(dir.path().join("app/Cargo.toml"))
+        .output()
+        .unwrap();
+
+    let text = success_stdout(&out);
+    assert!(!text.contains('\u{1b}'), "{text}");
+    assert_eq!(text.lines().count(), 4, "{text}");
+}
+
+#[test]
 fn a_feature_that_is_not_enabled_is_an_error() {
     let dir = app_and_dep(
         "\n[features]\nrt = []\n",

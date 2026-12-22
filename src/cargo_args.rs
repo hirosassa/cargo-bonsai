@@ -70,9 +70,14 @@ impl BuildSelection {
 }
 
 /// The cargo binary to run: `$CARGO` when set (as under `cargo run`/`cargo test`).
+///
+/// Colour is off whatever `CARGO_TERM_COLOR` says: its escape codes would end up inside the
+/// text we parse (`cargo tree` colours its `(*)` markers) and inside error messages we print.
 #[must_use]
 pub fn cargo() -> Command {
-    Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+    let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cmd.env("CARGO_TERM_COLOR", "never");
+    cmd
 }
 
 /// A cargo command that builds into `target_dir` with no compiler wrapper.
