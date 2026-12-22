@@ -3,7 +3,7 @@
 
 use std::fs;
 
-use crate::cargo_args::{BuildSelection, uncached_cargo};
+use crate::cargo_args::{BuildSelection, CargoError, clean_build};
 use crate::cargo_messages;
 
 #[derive(Debug, clap::Args)]
@@ -21,8 +21,8 @@ pub struct TimeOptions {
 pub enum BuildError {
     #[error("failed to prepare or read the build output: {0}")]
     Io(#[from] std::io::Error),
-    #[error("`cargo build` failed: {0}")]
-    Failed(String),
+    #[error(transparent)]
+    Cargo(#[from] CargoError),
     #[error(transparent)]
     Binary(#[from] cargo_messages::Error),
 }
@@ -59,30 +59,24 @@ fn build(
     bin: Option<&str>,
 ) -> Result<ReportBuild, BuildError> {
     let target_dir = tempfile::tempdir()?;
-    let mut cmd = uncached_cargo(target_dir.path());
-    cmd.args(["build", "--timings", "--color", "never"]);
+    let mut args = vec!["build", "--timings", "--color", "never"];
     if keep_binary {
-        cmd.args(["--message-format", "json"]);
+        args.extend(["--message-format", "json"]);
     }
     if let Some(bin) = bin {
-        cmd.args(["--bin", bin]);
+        args.extend(["--bin", bin]);
     }
     if options.release {
-        cmd.arg("--release");
+        args.push("--release");
     }
-    if let Some(jobs) = options.jobs {
-        cmd.arg("--jobs").arg(jobs.to_string());
+    let jobs = options.jobs.map(|jobs| jobs.to_string());
+    if let Some(jobs) = &jobs {
+        args.extend(["--jobs", jobs]);
     }
-    options.build.apply(&mut cmd);
 
-    let output = cmd.output()?;
-    if !output.status.success() {
-        return Err(BuildError::Failed(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ));
-    }
+    let stdout = clean_build(target_dir.path(), &options.build, args, "cargo build")?;
     let binary = if keep_binary {
-        match cargo_messages::binary(&String::from_utf8_lossy(&output.stdout), bin) {
+        match cargo_messages::binary(&stdout, bin) {
             Ok(bin) => Some(fs::read(bin.path)?),
             Err(cargo_messages::Error::NoBinary) => None,
             Err(other) => return Err(other.into()),

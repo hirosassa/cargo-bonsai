@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
-use crate::cargo_args::{BuildSelection, uncached_cargo};
+use crate::cargo_args::{BuildSelection, CargoError, clean_build, run_command, uncached_cargo};
 use crate::cargo_messages::{self, Binary};
 
 #[derive(Debug, clap::Args)]
@@ -20,16 +20,14 @@ pub struct WhyOptions {
 
 #[derive(Debug, thiserror::Error)]
 pub enum WhyError {
-    #[error("failed to run cargo: {0}")]
+    #[error("failed to prepare the build directory: {0}")]
     Io(#[from] std::io::Error),
     #[error("could not read the built binary: {0}")]
     ReadBinary(std::io::Error),
-    #[error("`cargo` failed: {0}")]
-    Failed(String),
+    #[error(transparent)]
+    Cargo(#[from] CargoError),
     #[error(transparent)]
     Messages(#[from] cargo_messages::Error),
-    #[error("`cargo` printed non-UTF-8 output: {0}")]
-    NotUtf8(#[from] std::string::FromUtf8Error),
     #[error("tracing why a symbol is live is only supported on macOS and Linux so far")]
     UnsupportedPlatform,
     #[error("could not locate rustc's bundled lld: {0}")]
@@ -73,13 +71,10 @@ pub fn ensure_supported() -> Result<(), WhyError> {
 /// Runs `rustc` with `args` and returns its trimmed stdout.
 fn rustc_output(args: &[&str]) -> Result<String, WhyError> {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let out = std::process::Command::new(rustc).args(args).output()?;
-    if !out.status.success() {
-        return Err(WhyError::NoLld(
-            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        ));
-    }
-    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    let mut cmd = std::process::Command::new(rustc);
+    cmd.args(args);
+    let out = run_command(cmd, "rustc").map_err(|e| WhyError::NoLld(e.to_string()))?;
+    Ok(out.trim().to_owned())
 }
 
 /// Where rustc keeps its bundled `ld.lld` wrapper.
@@ -135,35 +130,22 @@ fn why_live_args(symbol: &str) -> Result<Vec<String>, WhyError> {
         .collect())
 }
 
-/// Runs cargo and returns its stdout (cargo's JSON messages); on failure includes rustc's errors.
-fn run(mut cmd: std::process::Command) -> Result<String, WhyError> {
-    let output = cmd.output()?;
-    let stdout = String::from_utf8(output.stdout)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let errors = cargo_messages::rendered_errors(&stdout);
-        return Err(WhyError::Failed(
-            format!("{errors}\n{}", stderr.trim()).trim().to_owned(),
-        ));
-    }
-    Ok(stdout)
-}
-
 fn profile(options: &WhyOptions) -> &'static str {
     if options.release { "release" } else { "dev" }
 }
 
 /// Flags that both steps must share: any difference in the build configuration changes the
 /// crate hashes embedded in mangled names, so the symbol found in step one would not exist.
-fn apply_common(cmd: &mut std::process::Command, options: &WhyOptions) {
+fn common_args(options: &WhyOptions) -> Vec<String> {
     // Stripped binaries have no symbols to search.
-    cmd.args([
-        "--config",
-        &format!("profile.{}.strip=\"none\"", profile(options)),
-    ]);
+    let mut args = vec![
+        "--config".to_owned(),
+        format!("profile.{}.strip=\"none\"", profile(options)),
+    ];
     if options.release {
-        cmd.arg("--release");
+        args.push("--release".to_owned());
     }
+    args
 }
 
 /// Builds the binary so its symbols can be searched.
@@ -172,15 +154,18 @@ fn apply_common(cmd: &mut std::process::Command, options: &WhyOptions) {
 /// Fails when the build fails or produces no (or an ambiguous) binary.
 pub fn build(options: &WhyOptions) -> Result<Built, WhyError> {
     let dir = tempfile::tempdir()?;
-    let mut cmd = uncached_cargo(dir.path());
-    cmd.args(["build", "--message-format", "json"]);
-    apply_common(&mut cmd, options);
+    let mut args = vec![
+        "build".to_owned(),
+        "--message-format".to_owned(),
+        "json".to_owned(),
+    ];
+    args.extend(common_args(options));
     if let Some(bin) = &options.bin {
-        cmd.args(["--bin", bin]);
+        args.extend(["--bin".to_owned(), bin.clone()]);
     }
-    options.build.apply(&mut cmd);
 
-    let binary = cargo_messages::binary(&run(cmd)?, options.bin.as_deref())?;
+    let stdout = clean_build(dir.path(), &options.build, args, "cargo build")?;
+    let binary = cargo_messages::binary(&stdout, options.bin.as_deref())?;
     Ok(Built { dir, binary })
 }
 
@@ -205,14 +190,14 @@ pub fn linker_report(
         "--bin",
         &built.binary.name,
     ]);
-    apply_common(&mut cmd, options);
+    cmd.args(common_args(options));
     options.build.apply_except_packages(&mut cmd);
     // `--force-warn` keeps the report visible even under `-A linker-messages` / `--cap-lints`.
     cmd.arg("--")
         .args(&link_args)
         .args(["--force-warn", "linker-messages"]);
 
-    let report = cargo_messages::linker_messages(&run(cmd)?);
+    let report = cargo_messages::linker_messages(&run_command(cmd, "cargo rustc")?);
     if report.trim().is_empty() {
         return Err(WhyError::NoLinkerOutput);
     }

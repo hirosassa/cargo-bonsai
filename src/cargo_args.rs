@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::cargo_messages::rendered_errors;
+
 /// Which build to examine; mirrors the matching cargo flags.
 #[derive(Debug, clap::Args)]
 pub struct BuildSelection {
@@ -83,4 +85,96 @@ pub fn uncached_cargo(target_dir: &Path) -> Command {
         .env_remove("RUSTC_WRAPPER")
         .env("CARGO_BUILD_RUSTC_WRAPPER", "");
     cmd
+}
+
+/// Why a cargo (or rustc) child process gave no usable output.
+#[derive(Debug, thiserror::Error)]
+pub enum CargoError {
+    #[error("failed to run `{what}`: {source}")]
+    Spawn {
+        what: &'static str,
+        source: std::io::Error,
+    },
+    #[error("`{what}` failed: {detail}")]
+    Failed { what: &'static str, detail: String },
+    #[error("`{what}` produced non-UTF-8 output")]
+    NotUtf8 { what: &'static str },
+}
+
+/// Runs `cmd` to completion and returns its stdout.
+///
+/// On failure the error carries rustc's rendered errors (from `--message-format json` stdout)
+/// followed by stderr, so a failing build shows the compiler's message.
+///
+/// # Errors
+/// Fails when the process cannot be started, its stdout is not UTF-8, or it exits unsuccessfully.
+pub fn run_command(mut cmd: Command, what: &'static str) -> Result<String, CargoError> {
+    let output = cmd
+        .output()
+        .map_err(|source| CargoError::Spawn { what, source })?;
+    let stdout = String::from_utf8(output.stdout).map_err(|_| CargoError::NotUtf8 { what })?;
+    if !output.status.success() {
+        let errors = rendered_errors(&stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(CargoError::Failed {
+            what,
+            detail: format!("{errors}\n{}", stderr.trim()).trim().to_owned(),
+        });
+    }
+    Ok(stdout)
+}
+
+/// A clean build of `args` (plus the selection) into `target_dir`; returns cargo's stdout.
+///
+/// # Errors
+/// Fails like [`run_command`].
+pub fn clean_build<S: AsRef<std::ffi::OsStr>>(
+    target_dir: &Path,
+    selection: &BuildSelection,
+    args: impl IntoIterator<Item = S>,
+    what: &'static str,
+) -> Result<String, CargoError> {
+    let mut cmd = uncached_cargo(target_dir);
+    cmd.args(args);
+    selection.apply(&mut cmd);
+    run_command(cmd, what)
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test code")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_command_reports_stderr_of_a_failed_command() {
+        let mut cmd = cargo();
+        cmd.args(["metadata", "--manifest-path", "/nonexistent/Cargo.toml"]);
+
+        let err = run_command(cmd, "cargo metadata").unwrap_err();
+
+        let CargoError::Failed { what, detail } = &err else {
+            return assert!(matches!(err, CargoError::Failed { .. }), "{err:?}");
+        };
+        assert_eq!(*what, "cargo metadata");
+        assert!(detail.contains("/nonexistent/Cargo.toml"), "{detail}");
+    }
+
+    #[test]
+    fn run_command_returns_stdout_of_a_successful_command() {
+        let mut cmd = cargo();
+        cmd.arg("--version");
+
+        let out = run_command(cmd, "cargo --version").unwrap();
+
+        assert!(out.starts_with("cargo "), "{out}");
+    }
+
+    #[test]
+    fn run_command_reports_a_missing_program() {
+        let cmd = Command::new("/nonexistent/program");
+
+        let err = run_command(cmd, "program").unwrap_err();
+
+        assert!(matches!(err, CargoError::Spawn { .. }), "{err:?}");
+    }
 }
