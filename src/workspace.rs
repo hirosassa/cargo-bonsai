@@ -64,9 +64,54 @@ impl<T> Workspace<T> {
     }
 }
 
+/// Why `report` leaves a member out, given the binaries it builds; `None` when it can be
+/// reported. A member without a binary still has a time report, so it is only left out when
+/// the options ask for a size view; one with several needs `--bin`, which cannot be given
+/// per member.
+#[must_use]
+pub fn report_skip(bins: &[String], needs_binary: bool) -> Option<String> {
+    match bins {
+        [] if needs_binary => Some(
+            "builds no binary, which `--by module`, `--by file` and `--duplicates` need".to_owned(),
+        ),
+        [] | [_] => None,
+        several => Some(format!(
+            "builds several binaries ({}); report it alone with `-p` and `--bin`",
+            several.join(", ")
+        )),
+    }
+}
+
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test code")]
 mod tests {
     use super::*;
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_member_without_a_binary_is_reported_unless_a_size_view_needs_one() {
+        assert_eq!(report_skip(&[], false), None);
+        assert!(report_skip(&[], true).is_some_and(|reason| reason.contains("builds no binary")));
+    }
+
+    #[test]
+    fn a_member_with_one_binary_is_always_reported() {
+        assert_eq!(report_skip(&names(&["app"]), true), None);
+        assert_eq!(report_skip(&names(&["app"]), false), None);
+    }
+
+    #[test]
+    fn a_member_with_several_binaries_is_left_out_and_they_are_named() {
+        let reason = report_skip(&names(&["a", "b"]), false).unwrap();
+
+        assert!(
+            reason.contains("(a, b)") && reason.contains("--bin"),
+            "{reason}"
+        );
+    }
 
     fn sample() -> Workspace<u32> {
         Workspace {

@@ -23,7 +23,7 @@ use cargo_bonsai::timings;
 use cargo_bonsai::tree;
 use cargo_bonsai::unused;
 use cargo_bonsai::why_live;
-use cargo_bonsai::workspace::Workspace;
+use cargo_bonsai::workspace::{self, Member, Status, Workspace};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Invoked as `cargo bonsai ...`; cargo passes `bonsai` as the first argument.
@@ -84,6 +84,9 @@ enum Command {
         /// Also list generic functions instantiated several times, by total size
         #[arg(long)]
         duplicates: bool,
+        /// Report every member of the workspace in turn (one clean build each) instead of one package
+        #[arg(long, conflicts_with_all = ["package", "bin"])]
+        workspace: bool,
         #[command(flatten)]
         options: TimeOptions,
     },
@@ -178,6 +181,7 @@ enum Outcome {
     Features(tree::Chain),
     Time(timings::Timings, usize, bool),
     Report(breakdown::Breakdown, Detail, usize),
+    ReportWorkspace(Workspace<(breakdown::Breakdown, Detail)>, usize),
     Why(Vec<why_live::Chain>),
     Ablate(ablate::Ablation),
     AblatePlan(ablate::Plan),
@@ -232,8 +236,17 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             by,
             depth,
             duplicates,
+            workspace,
             options,
-        } => run_report(top, bin.as_deref(), by, depth, duplicates, &options),
+        } => {
+            let view = ReportView {
+                bin: bin.as_deref(),
+                by,
+                depth,
+                duplicates,
+            };
+            run_report_or_workspace(top, &view, &options, workspace)
+        }
         Command::Ablate { options }
         | Command::Unused { options }
         | Command::Suggest { options }
@@ -301,17 +314,87 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
     }
 }
 
-fn run_report(
-    top: usize,
-    bin: Option<&str>,
+/// What a `report` shows beyond the per-dependency table, and which binary it sizes.
+struct ReportView<'a> {
+    bin: Option<&'a str>,
     by: SizeBy,
     depth: Option<u8>,
     duplicates: bool,
+}
+
+impl ReportView<'_> {
+    /// Whether the options ask for something only a binary can give.
+    fn needs_binary(&self) -> bool {
+        !matches!(self.by, SizeBy::Crate) || self.duplicates
+    }
+}
+
+fn run_report_or_workspace(
+    top: usize,
+    view: &ReportView<'_>,
+    options: &TimeOptions,
+    workspace: bool,
+) -> Result<Outcome, Box<dyn Error>> {
+    if workspace {
+        run_report_workspace(top, view, options)
+    } else {
+        run_report(top, view, options)
+    }
+}
+
+fn run_report(
+    top: usize,
+    view: &ReportView<'_>,
     options: &TimeOptions,
 ) -> Result<Outcome, Box<dyn Error>> {
     // Cheap checks first: a workspace without `-p` should fail before a full build.
     let graph = dep_graph::parse(&cargo_tree::run_forward(&options.build, false)?)?;
     breakdown::single_root(&graph)?;
+    let (result, detail) = report_built(&graph, view, options)?;
+    Ok(Outcome::Report(result, detail, top))
+}
+
+/// [`run_report`] for each member of the workspace, one clean build after another.
+///
+/// Every member's dependency tree is read before the first build, so a member that cannot be
+/// reported stops the run before any time is spent.
+fn run_report_workspace(
+    top: usize,
+    view: &ReportView<'_>,
+    options: &TimeOptions,
+) -> Result<Outcome, Box<dyn Error>> {
+    let mut prepared = Vec::new();
+    for (package, bins) in cargo_metadata::member_bins(&options.build)? {
+        let mut one = options.clone();
+        one.build.package = vec![package.clone()];
+        let status = if let Some(reason) = workspace::report_skip(&bins, view.needs_binary()) {
+            Status::Skipped(reason)
+        } else {
+            let graph = dep_graph::parse(&cargo_tree::run_forward(&one.build, false)?)?;
+            breakdown::single_root(&graph)?;
+            Status::Done((graph, one))
+        };
+        prepared.push(Member { package, status });
+    }
+    let members = Workspace { members: prepared }.try_map(|package, (graph, one)| {
+        report_progress(package);
+        report_built(&graph, view, &one)
+    })?;
+    Ok(Outcome::ReportWorkspace(members, top))
+}
+
+/// Builds the package whose dependency `graph` is given and breaks the result down.
+fn report_built(
+    graph: &dep_graph::DepGraph,
+    view: &ReportView<'_>,
+    options: &TimeOptions,
+) -> Result<(breakdown::Breakdown, Detail), Box<dyn Error>> {
+    let ReportView {
+        bin,
+        by,
+        depth,
+        duplicates,
+    } = *view;
     let lib_names = cargo_metadata::lib_names(&options.build)?;
     let by_file = matches!(by, SizeBy::File);
     let roots = if by_file {
@@ -349,10 +432,9 @@ fn run_report(
         }
         None => Detail::default(),
     };
-    Ok(Outcome::Report(
-        breakdown_with_lib_names(&graph, &timings, sizes.as_ref(), &lib_names)?,
+    Ok((
+        breakdown_with_lib_names(graph, &timings, sizes.as_ref(), &lib_names)?,
         detail,
-        top,
     ))
 }
 
@@ -470,6 +552,8 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
             Ok(text::report_with(result, *top, detail))
         }
         (Outcome::Report(result, detail, top), true) => json::report_with(result, *top, detail),
+        (Outcome::ReportWorkspace(result, top), false) => Ok(text::report_workspace(result, *top)),
+        (Outcome::ReportWorkspace(result, top), true) => json::report_workspace(result, *top),
         (Outcome::Why(chains), false) => Ok(text::why(chains)),
         (Outcome::Why(chains), true) => json::why(chains),
         (Outcome::Ablate(result), false) => Ok(text::ablate(result)),

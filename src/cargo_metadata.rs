@@ -188,6 +188,36 @@ pub fn parse_lib_names(json: &str) -> Result<BTreeMap<String, String>, Error> {
         .collect())
 }
 
+/// Each package of `cargo metadata --no-deps` output (the workspace members) with the names
+/// of its binary targets.
+///
+/// # Errors
+/// Fails when the output is unreadable.
+pub fn parse_member_bins(json: &str) -> Result<Vec<(String, Vec<String>)>, Error> {
+    let metadata: AllTargets = serde_json::from_str(json)?;
+    Ok(metadata
+        .packages
+        .into_iter()
+        .map(|package| {
+            let bins = package
+                .targets
+                .into_iter()
+                .filter(|t| t.kind.iter().any(|k| k == "bin"))
+                .map(|t| t.name)
+                .collect();
+            (package.name, bins)
+        })
+        .collect())
+}
+
+/// The members of the workspace `build` selects with the binaries each builds.
+///
+/// # Errors
+/// Fails when cargo cannot be run or its output is unreadable.
+pub fn member_bins(build: &BuildSelection) -> Result<Vec<(String, Vec<String>)>, Error> {
+    parse_member_bins(&metadata_json(build, false)?)
+}
+
 /// The library names of every package the project of `build` uses.
 ///
 /// # Errors
@@ -230,6 +260,23 @@ mod tests {
         // No linkable library, so there is nothing to map.
         assert_eq!(names.get("tool"), None);
         assert_eq!(names.get("cdy"), None);
+    }
+
+    #[test]
+    fn members_are_listed_with_their_binary_targets_only() {
+        let json = r#"{"packages":[
+            {"name":"app","targets":[{"name":"app","kind":["bin"]},{"name":"app","kind":["lib"]},{"name":"tool","kind":["bin"]}]},
+            {"name":"lib","targets":[{"name":"lib","kind":["lib"]},{"name":"ex","kind":["example"]}]}
+        ]}"#;
+
+        assert_eq!(
+            parse_member_bins(json).unwrap(),
+            vec![
+                ("app".to_owned(), vec!["app".to_owned(), "tool".to_owned()]),
+                ("lib".to_owned(), Vec::new()),
+            ]
+        );
+        assert!(parse_member_bins("not json").is_err());
     }
 
     #[test]

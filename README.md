@@ -12,6 +12,7 @@ cargo bonsai ablate -p <crate>            what does each feature of a crate cost
 cargo bonsai unused -p <crate>            which features can probably go?
 cargo bonsai suggest -p <crate>           which edits would switch them off?
 cargo bonsai unused --workspace           the same, for every workspace member
+cargo bonsai report --workspace           the cost of each member's dependencies, member by member
 cargo bonsai versions                     which crates are built in several versions?
 ```
 
@@ -219,7 +220,7 @@ edits as `proposals[].changes` with a `kind` field.
 
 ## `--workspace`: every member at once
 
-`ablate`, `unused` and `suggest` examine one package, so a workspace needs `-p`. With
+`report`, `ablate`, `unused` and `suggest` examine one package, so a workspace needs `-p`. With
 `--workspace` they run over each member in turn (builds are sequential, so this is slow) and
 group the output under a `== <member> ==` heading. A member with no enabled feature is listed
 as skipped. Any other failure (a member that does not build, or has several binaries) stops
@@ -237,6 +238,27 @@ the plan of the builds `ablate` would run. `--workspace` cannot be combined with
 "skipped"}]}`: `result` is what the same command prints for one package, `null` for a skipped
 member, whose `skipped` holds the reason. Each member is measured on its own, so a feature
 that is a candidate in one member says nothing about the same-named feature in another.
+
+### `report --workspace`
+
+Each member gets its own clean build and its own `report`, exactly as `report -p <member>`
+would print it, under a `== <member> ==` heading; the builds are one per member. A dependency
+shared by several members is counted in each of them (the exclusive and inclusive columns
+answer "what does this member's dependency cost this member"), so the members' numbers do not
+add up to a whole-workspace build. A member that is a library gets the time columns only.
+
+Left out, with the reason shown: a member with several binaries (`--bin` cannot be chosen per
+member: report it alone with `-p` and `--bin`), and, when `--by module`, `--by file` or
+`--duplicates` is given, a member that builds no binary. All members' dependency trees are
+read before the first build, so a member that cannot be examined stops the run before any
+time is spent; a build that fails stops the whole run. `--workspace` cannot be combined with
+`-p` or `--bin`. `--json` has the same `{"members": [...]}` shape as above, and each
+`result` is the report `report --json` prints for that package, which is unchanged.
+
+```
+cargo bonsai report --workspace --release
+cargo bonsai report --workspace --release --json > report.json
+```
 
 ### Features another member keeps on
 
