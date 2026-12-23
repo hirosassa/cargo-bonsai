@@ -33,7 +33,7 @@ pub struct Breakdown {
     pub sized: bool,
     pub rows: Vec<Row>,
     /// Binary bytes no package in the graph claims: std/core/alloc, generics instantiated
-    /// from them, C code, crates whose library name differs from the package name.
+    /// from them, C code.
     pub unattributed_bytes: u64,
     /// Crates present in several versions. Symbols carry no version, so their bytes are
     /// left unattributed rather than charged in full to each version.
@@ -98,8 +98,7 @@ fn units_by_package(timings: &Timings) -> BTreeMap<(&str, &str), PackageUnits<'_
     by_package
 }
 
-/// `sizes` is per crate with `_` in names (see `symbols::sizes_by_crate`); `None` when
-/// there is no binary to size.
+/// `breakdown_with_lib_names` for packages whose library is named after the package.
 ///
 /// # Errors
 /// Fails when the graph does not have exactly one root, or the sizes overflow.
@@ -107,6 +106,21 @@ pub fn breakdown(
     graph: &DepGraph,
     timings: &Timings,
     sizes: Option<&BTreeMap<String, u64>>,
+) -> Result<Breakdown, Error> {
+    breakdown_with_lib_names(graph, timings, sizes, &BTreeMap::new())
+}
+
+/// `sizes` is per crate with `_` in names (see `symbols::sizes_by_crate`); `None` when
+/// there is no binary to size. `lib_names` maps a package name to its library name where
+/// the two differ (see `cargo_metadata::lib_names`); others are looked up by package name.
+///
+/// # Errors
+/// Fails when the graph does not have exactly one root, or the sizes overflow.
+pub fn breakdown_with_lib_names(
+    graph: &DepGraph,
+    timings: &Timings,
+    sizes: Option<&BTreeMap<String, u64>>,
+    lib_names: &BTreeMap<String, String>,
 ) -> Result<Breakdown, Error> {
     let root = single_root(graph)?;
 
@@ -125,7 +139,10 @@ pub fn breakdown(
     let size_of = |name: &str| {
         sizes
             .filter(|_| !ambiguous.contains(name))
-            .and_then(|s| s.get(&name.replace('-', "_")))
+            .and_then(|s| match lib_names.get(name) {
+                Some(lib) => s.get(lib),
+                None => s.get(&name.replace('-', "_")),
+            })
             .copied()
             .unwrap_or(0)
     };
@@ -189,6 +206,31 @@ mod tests {
 
     fn timings_of(units: &[String]) -> Timings {
         test_support::timings_of(&units.join(","))
+    }
+
+    #[test]
+    fn a_crate_is_sized_by_its_lib_name_when_that_differs_from_the_package_name() {
+        let graph = parse("0app v1.0.0\n1my-pkg v1.0.0\n").unwrap();
+        let sizes = BTreeMap::from([("app".to_owned(), 5), ("other_name".to_owned(), 70)]);
+        let lib_names = BTreeMap::from([("my-pkg".to_owned(), "other_name".to_owned())]);
+
+        let result =
+            breakdown_with_lib_names(&graph, &timings_of(&[]), Some(&sizes), &lib_names).unwrap();
+
+        assert_eq!(result.rows.first().unwrap().cost.exclusive.bytes, 70);
+        assert_eq!(result.unattributed_bytes, 0);
+    }
+
+    #[test]
+    fn without_a_lib_name_the_package_name_with_underscores_is_used() {
+        let graph = parse("0app v1.0.0\n1my-pkg v1.0.0\n").unwrap();
+        let sizes = BTreeMap::from([("my_pkg".to_owned(), 9)]);
+
+        let result =
+            breakdown_with_lib_names(&graph, &timings_of(&[]), Some(&sizes), &BTreeMap::new())
+                .unwrap();
+
+        assert_eq!(result.rows.first().unwrap().cost.exclusive.bytes, 9);
     }
 
     #[test]

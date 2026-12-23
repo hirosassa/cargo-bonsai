@@ -78,10 +78,14 @@ pub fn parse(json: &str, package: Option<&str>) -> Result<OwnFeatures, Error> {
     })
 }
 
-/// `cargo metadata --no-deps` output for the workspace `build` selects.
-fn metadata_json(build: &BuildSelection) -> Result<String, CargoError> {
+/// `cargo metadata` output for the workspace `build` selects; `with_deps` also lists every
+/// dependency, which is far larger.
+fn metadata_json(build: &BuildSelection, with_deps: bool) -> Result<String, CargoError> {
     let mut cmd = cargo();
-    cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
+    cmd.args(["metadata", "--format-version", "1"]);
+    if !with_deps {
+        cmd.arg("--no-deps");
+    }
     if let Some(path) = &build.manifest_path {
         cmd.arg("--manifest-path").arg(path);
     }
@@ -100,7 +104,7 @@ fn metadata_json(build: &BuildSelection) -> Result<String, CargoError> {
 /// Fails when cargo cannot be run, or the package cannot be chosen.
 pub fn own_features(build: &BuildSelection) -> Result<OwnFeatures, Error> {
     parse(
-        &metadata_json(build)?,
+        &metadata_json(build, false)?,
         build.package.first().map(String::as_str),
     )
 }
@@ -123,7 +127,56 @@ pub fn parse_workspace_root(json: &str) -> Result<String, Error> {
 /// # Errors
 /// Fails when cargo cannot be run or its output is unreadable.
 pub fn workspace_root(build: &BuildSelection) -> Result<String, Error> {
-    parse_workspace_root(&metadata_json(build)?)
+    parse_workspace_root(&metadata_json(build, false)?)
+}
+
+#[derive(Deserialize)]
+struct Target {
+    name: String,
+    kind: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct PackageTargets {
+    name: String,
+    targets: Vec<Target>,
+}
+
+#[derive(Deserialize)]
+struct AllTargets {
+    packages: Vec<PackageTargets>,
+}
+
+/// Target kinds whose code ends up in a linked binary under the target's name.
+const LINKED_KINDS: [&str; 4] = ["lib", "rlib", "dylib", "proc-macro"];
+
+/// Package name -> the name its library's symbols carry (`-` as `_`), for every package in
+/// `cargo metadata` output that has a library target. Symbols use the lib name, which
+/// `[lib] name` can set apart from the package name.
+///
+/// # Errors
+/// Fails when the output is unreadable.
+pub fn parse_lib_names(json: &str) -> Result<BTreeMap<String, String>, Error> {
+    let metadata: AllTargets = serde_json::from_str(json)?;
+    Ok(metadata
+        .packages
+        .into_iter()
+        .filter_map(|package| {
+            let lib = package
+                .targets
+                .into_iter()
+                .find(|t| t.kind.iter().any(|k| LINKED_KINDS.contains(&k.as_str())))?;
+            Some((package.name, lib.name.replace('-', "_")))
+        })
+        .collect())
+}
+
+/// The library names of every package the project of `build` uses.
+///
+/// # Errors
+/// Fails when cargo cannot be run or its output is unreadable.
+pub fn lib_names(build: &BuildSelection) -> Result<BTreeMap<String, String>, Error> {
+    parse_lib_names(&metadata_json(build, true)?)
 }
 
 #[cfg(test)]
@@ -135,6 +188,37 @@ mod tests {
         {"name":"a","features":{"default":["x"],"x":[]}},
         {"name":"b","features":{}}
     ]}"#;
+
+    #[test]
+    fn a_lib_target_named_unlike_its_package_is_mapped_with_underscores() {
+        let json = r#"{"packages":[
+            {"name":"my-pkg","targets":[{"name":"other-name","kind":["lib"]}]},
+            {"name":"plain-dep","targets":[{"name":"plain-dep","kind":["rlib"]}]},
+            {"name":"derive-pkg","targets":[{"name":"derive_impl","kind":["proc-macro"]}]},
+            {"name":"tool","targets":[{"name":"tool","kind":["bin"]}]},
+            {"name":"cdy","targets":[{"name":"cdy","kind":["cdylib"]}]}
+        ]}"#;
+
+        let names = parse_lib_names(json).unwrap();
+
+        assert_eq!(names.get("my-pkg").map(String::as_str), Some("other_name"));
+        assert_eq!(
+            names.get("plain-dep").map(String::as_str),
+            Some("plain_dep")
+        );
+        assert_eq!(
+            names.get("derive-pkg").map(String::as_str),
+            Some("derive_impl")
+        );
+        // No linkable library, so there is nothing to map.
+        assert_eq!(names.get("tool"), None);
+        assert_eq!(names.get("cdy"), None);
+    }
+
+    #[test]
+    fn unreadable_metadata_gives_no_lib_names() {
+        assert!(parse_lib_names("not json").is_err());
+    }
 
     #[test]
     fn the_workspace_root_is_read_from_the_metadata() {

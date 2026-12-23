@@ -131,6 +131,40 @@ fn json_output_has_one_entry_per_dependency_with_sizes_for_a_binary() {
 }
 
 #[test]
+fn a_dependency_whose_lib_name_differs_from_its_package_name_is_sized() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    krate(
+        root,
+        "renamed-pkg",
+        "\n[lib]\nname = \"other_lib\"\n",
+        "#[inline(never)]\npub fn work(n: u64) -> u64 { (0..n).fold(1, |a, b| a.wrapping_mul(b | 1).wrapping_add(17)) }\n",
+    );
+    krate(
+        root,
+        "app",
+        "\n[dependencies]\nrenamed-pkg = { path = \"../renamed-pkg\" }\n",
+        "",
+    );
+    fs::remove_file(root.join("app/src/lib.rs")).unwrap();
+    write(
+        &root.join("app/src/main.rs"),
+        "fn main() { println!(\"{}\", other_lib::work(std::env::args().count() as u64)); }\n",
+    );
+
+    let text = success_stdout(&report(&root.join("app/Cargo.toml"), &["--json"]));
+
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json.pointer("/dependencies/0/name").unwrap(), "renamed-pkg");
+    let bytes = json
+        .pointer("/dependencies/0/exclusive/bytes")
+        .unwrap()
+        .as_u64()
+        .unwrap();
+    assert!(bytes > 0, "{text}");
+}
+
+#[test]
 fn json_output_of_a_library_has_null_sizes() {
     let dir = workspace_like(false);
 

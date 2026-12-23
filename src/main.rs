@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use cargo_bonsai::ablate::{self, AblateOptions};
-use cargo_bonsai::breakdown::{self, breakdown};
+use cargo_bonsai::breakdown::{self, breakdown_with_lib_names};
 use cargo_bonsai::cargo_args::BuildSelection;
 use cargo_bonsai::cargo_build::{self, TimeOptions};
 use cargo_bonsai::cargo_metadata;
@@ -146,6 +146,7 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             // Cheap checks first: a workspace without `-p` should fail before a full build.
             let graph = dep_graph::parse(&cargo_tree::run_forward(&options.build, false)?)?;
             breakdown::single_root(&graph)?;
+            let lib_names = cargo_metadata::lib_names(&options.build)?;
             let by_file = matches!(by, SizeBy::File);
             let roots = if by_file {
                 source_roots(&options.build)?
@@ -184,7 +185,7 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
                 None => Detail::default(),
             };
             Ok(Outcome::Report(
-                breakdown(&graph, &timings, sizes.as_ref())?,
+                breakdown_with_lib_names(&graph, &timings, sizes.as_ref(), &lib_names)?,
                 detail,
                 top,
             ))
