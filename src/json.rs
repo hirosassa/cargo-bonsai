@@ -13,6 +13,7 @@ use crate::diff::{self, Diff, Kind, Verdict};
 use crate::symbols;
 use crate::timings::Timings;
 use crate::tree::Chain;
+use crate::unused::{self, Unused};
 use crate::why_live;
 
 /// Millisecond precision: more digits only show float noise (`0.32000000000000006`).
@@ -440,6 +441,69 @@ pub fn ablate(result: &Ablation) -> Result<String, serde_json::Error> {
 }
 
 #[derive(Serialize)]
+struct UnusedCandidate {
+    feature: String,
+    also_removed: Vec<String>,
+    /// Binary size saved; `null` without a binary.
+    size_saved_bytes: Option<i64>,
+    /// Wall-clock seconds saved, to the millisecond: one measurement, not a benchmark.
+    time_saved_seconds: f64,
+    removed_crates: Vec<String>,
+    crate_size_saved: Vec<CrateBytes>,
+}
+
+#[derive(Serialize)]
+struct Skipped {
+    /// Features the package does not build without.
+    required: usize,
+    /// Features whose removal changes neither size nor crates.
+    no_effect: usize,
+}
+
+#[derive(Serialize)]
+struct UnusedReport {
+    package: String,
+    baseline_bytes: Option<u64>,
+    candidates: Vec<UnusedCandidate>,
+    skipped: Skipped,
+    note: String,
+}
+
+/// # Errors
+/// Fails only if serialisation does.
+pub fn unused(result: &Unused) -> Result<String, serde_json::Error> {
+    to_string(&UnusedReport {
+        package: result.package.clone(),
+        baseline_bytes: result.baseline_bytes,
+        candidates: result
+            .candidates
+            .iter()
+            .map(|candidate| UnusedCandidate {
+                feature: candidate.feature.clone(),
+                also_removed: candidate.also_removed.clone(),
+                size_saved_bytes: candidate.delta.bytes,
+                time_saved_seconds: rounded(candidate.delta.seconds),
+                removed_crates: candidate.delta.removed_crates.clone(),
+                crate_size_saved: candidate
+                    .delta
+                    .crate_bytes
+                    .iter()
+                    .map(|(krate, bytes)| CrateBytes {
+                        krate: krate.clone(),
+                        bytes: *bytes,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        skipped: Skipped {
+            required: result.required,
+            no_effect: result.no_effect,
+        },
+        note: unused::NOTES.join(" "),
+    })
+}
+
+#[derive(Serialize)]
 struct Measured {
     seconds: f64,
     bytes: Option<u64>,
@@ -602,6 +666,42 @@ mod tests {
     use crate::breakdown::breakdown;
     use crate::dep_graph::parse;
     use crate::test_support::timings_of;
+
+    fn sample_unused() -> crate::unused::Unused {
+        use crate::ablate::Delta;
+        use crate::unused::{Candidate, Unused};
+        Unused {
+            package: "app v0.1.0".to_owned(),
+            baseline_bytes: Some(4096),
+            candidates: vec![
+                Candidate {
+                    feature: "tls".to_owned(),
+                    also_removed: Vec::new(),
+                    delta: Delta {
+                        bytes: Some(2048),
+                        seconds: 1.5,
+                        removed_crates: vec![
+                            "rustls v0.23.0".to_owned(),
+                            "ring v0.17.0".to_owned(),
+                        ],
+                        crate_bytes: vec![("rustls".to_owned(), 1536), ("app".to_owned(), 512)],
+                    },
+                },
+                Candidate {
+                    feature: "std".to_owned(),
+                    also_removed: vec!["default".to_owned()],
+                    delta: Delta {
+                        bytes: Some(64),
+                        seconds: 0.0,
+                        removed_crates: Vec::new(),
+                        crate_bytes: Vec::new(),
+                    },
+                },
+            ],
+            required: 2,
+            no_effect: 1,
+        }
+    }
 
     fn parsed(text: &str) -> Value {
         serde_json::from_str(text).unwrap()
@@ -876,5 +976,28 @@ mod tests {
         let value = parsed(&super::diff(&crate::test_support::sample_diff(), None, 5).unwrap());
 
         assert!(value.get("gate").is_none());
+    }
+
+    #[test]
+    fn unused_json_has_the_pinned_schema() {
+        let value = parsed(&unused(&sample_unused()).unwrap());
+
+        assert_eq!(value["package"], "app v0.1.0");
+        assert_eq!(value["skipped"], json!({"required": 2, "no_effect": 1}));
+        assert!(value["note"].as_str().unwrap().contains("candidates"));
+        let tls = &value["candidates"][0];
+        assert_eq!(tls["feature"], "tls");
+        assert_eq!(tls["also_removed"], json!([]));
+        assert_eq!(tls["size_saved_bytes"], 2048);
+        assert_eq!(tls["time_saved_seconds"], 1.5);
+        assert_eq!(
+            tls["removed_crates"],
+            json!(["rustls v0.23.0", "ring v0.17.0"])
+        );
+        assert_eq!(
+            tls["crate_size_saved"],
+            json!([{"crate": "rustls", "bytes": 1536}, {"crate": "app", "bytes": 512}])
+        );
+        assert_eq!(value["candidates"][1]["also_removed"], json!(["default"]));
     }
 }
