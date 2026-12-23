@@ -22,6 +22,7 @@ use cargo_bonsai::timings;
 use cargo_bonsai::tree;
 use cargo_bonsai::unused;
 use cargo_bonsai::why_live;
+use cargo_bonsai::workspace::Workspace;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Invoked as `cargo bonsai ...`; cargo passes `bonsai` as the first argument.
@@ -158,6 +159,10 @@ enum Outcome {
     AblatePlan(ablate::Plan),
     Unused(unused::Unused),
     Suggest(suggest::Suggestions),
+    AblateWorkspace(Workspace<ablate::Ablation>),
+    AblatePlanWorkspace(Workspace<ablate::Plan>),
+    UnusedWorkspace(Workspace<unused::Unused>),
+    SuggestWorkspace(Workspace<suggest::Suggestions>),
     Diff(diff::Diff, Option<diff::Verdict>, usize),
 }
 
@@ -204,23 +209,48 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             duplicates,
             options,
         } => run_report(top, bin.as_deref(), by, depth, duplicates, &options),
+        Command::Ablate { options }
+        | Command::Unused { options }
+        | Command::Suggest { options }
+            if options.plan && options.workspace =>
+        {
+            Ok(Outcome::AblatePlanWorkspace(ablate::plan_workspace(
+                &options,
+            )?))
+        }
         Command::Ablate { options } if options.plan => {
             Ok(Outcome::AblatePlan(ablate::plan(&options)?))
         }
-        Command::Ablate { options } => Ok(Outcome::Ablate(ablate::run(&options, &mut |step| {
-            eprintln!("building {step}...");
-        })?)),
+        Command::Ablate { options } if options.workspace => Ok(Outcome::AblateWorkspace(
+            ablate::run_workspace(&options, &mut report_progress)?,
+        )),
+        Command::Ablate { options } => Ok(Outcome::Ablate(ablate::run(
+            &options,
+            &mut report_progress,
+        )?)),
         Command::Unused { options } if options.plan => Err(
             "`unused` has no --plan; use `ablate --plan` to list the builds it would run".into(),
         ),
+        Command::Unused { options } if options.workspace => Ok(Outcome::UnusedWorkspace(
+            ablate::run_workspace(&options, &mut report_progress)?.map(unused::find),
+        )),
         Command::Unused { options } => {
-            let ablation = ablate::run(&options, &mut |step| eprintln!("building {step}..."))?;
+            let ablation = ablate::run(&options, &mut report_progress)?;
             Ok(Outcome::Unused(unused::find(ablation)))
         }
         Command::Suggest { options } if options.plan => Err(
             "`suggest` has no --plan; use `ablate --plan` to list the builds it would run".into(),
         ),
-        Command::Suggest { options } => run_suggest(&options),
+        Command::Suggest { options } if options.workspace => {
+            let members = ablate::run_workspace(&options, &mut report_progress)?;
+            Ok(Outcome::SuggestWorkspace(members.try_map(
+                |package, ablation| suggest_for(&options, Some(package), ablation),
+            )?))
+        }
+        Command::Suggest { options } => {
+            let ablation = ablate::run(&options, &mut report_progress)?;
+            Ok(Outcome::Suggest(suggest_for(&options, None, ablation)?))
+        }
         Command::Diff {
             base,
             head,
@@ -300,14 +330,26 @@ fn run_report(
     ))
 }
 
-fn run_suggest(options: &AblateOptions) -> Result<Outcome, Box<dyn Error>> {
-    let build = &options.options.build;
-    let features = cargo_metadata::own_features(build)?;
-    let ablation = ablate::run(options, &mut |step| eprintln!("building {step}..."))?;
+fn report_progress(step: &str) {
+    eprintln!("building {step}...");
+}
+
+/// The edits for the candidates of `ablation`. `package` overrides `-p` (a workspace run
+/// examines each member in turn); `None` means the options already pick the package.
+fn suggest_for(
+    options: &AblateOptions,
+    package: Option<&str>,
+    ablation: ablate::Ablation,
+) -> Result<suggest::Suggestions, Box<dyn Error>> {
+    let mut build = options.options.build.clone();
+    if let Some(package) = package {
+        build.package = vec![package.to_owned()];
+    }
+    let features = cargo_metadata::own_features(&build)?;
     let unused = unused::find(ablation);
     // One `cargo tree` for every candidate: it is cargo's own answer to who enables what.
     let tree_options = TreeOptions {
-        build: build.clone(),
+        build,
         with_dev: false,
     };
     let graph = tree::parse(&cargo_tree::run(&features.package, &tree_options)?)?;
@@ -321,11 +363,7 @@ fn run_suggest(options: &AblateOptions) -> Result<Outcome, Box<dyn Error>> {
             )
         })
         .collect();
-    Ok(Outcome::Suggest(suggest::suggest(
-        unused,
-        &enablers,
-        &features.features,
-    )))
+    Ok(suggest::suggest(unused, &enablers, &features.features))
 }
 
 fn run_diff(
@@ -375,6 +413,14 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
         (Outcome::Unused(result), true) => json::unused(result),
         (Outcome::Suggest(result), false) => Ok(text::suggest(result)),
         (Outcome::Suggest(result), true) => json::suggest(result),
+        (Outcome::AblateWorkspace(result), false) => Ok(text::ablate_workspace(result)),
+        (Outcome::AblateWorkspace(result), true) => json::ablate_workspace(result),
+        (Outcome::AblatePlanWorkspace(plan), false) => Ok(text::ablate_plan_workspace(plan)),
+        (Outcome::AblatePlanWorkspace(plan), true) => json::ablate_plan_workspace(plan),
+        (Outcome::UnusedWorkspace(result), false) => Ok(text::unused_workspace(result)),
+        (Outcome::UnusedWorkspace(result), true) => json::unused_workspace(result),
+        (Outcome::SuggestWorkspace(result), false) => Ok(text::suggest_workspace(result)),
+        (Outcome::SuggestWorkspace(result), true) => json::suggest_workspace(result),
         (Outcome::Diff(result, verdict, top), false) => {
             Ok(text::diff(result, verdict.as_ref(), *top))
         }

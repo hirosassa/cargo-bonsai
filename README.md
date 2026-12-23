@@ -11,6 +11,7 @@ cargo bonsai why <symbol>                 what keeps this symbol in the binary?
 cargo bonsai ablate -p <crate>            what does each feature of a crate cost?
 cargo bonsai unused -p <crate>            which features can probably go?
 cargo bonsai suggest -p <crate>           which edits would switch them off?
+cargo bonsai unused --workspace           the same, for every workspace member
 ```
 
 Rust has no tree shaking of the kind JavaScript bundlers do: a dependency you merely
@@ -212,6 +213,27 @@ this manifest, so it only appears as a count, as do features whose enabler was n
 Same options as `unused`. Each saving was measured on its own; the savings of several edits
 overlap and do not add up. As with `unused`, run your tests after an edit. `--json` adds the
 edits as `proposals[].changes` with a `kind` field.
+
+## `--workspace`: every member at once
+
+`ablate`, `unused` and `suggest` examine one package, so a workspace needs `-p`. With
+`--workspace` they run over each member in turn (builds are sequential, so this is slow) and
+group the output under a `== <member> ==` heading. A member with no enabled feature is listed
+as skipped. Any other failure (a member that does not build, or has several binaries) stops
+the whole run without output, and each member gets a fresh target directory, so shared
+dependencies are rebuilt per member: use `-p` for the members you care about.
+
+```
+cargo bonsai unused --workspace --release
+cargo bonsai ablate --workspace --plan    # builds per member and in total, nothing is built
+```
+
+`--plan` is only available on `unused` and `suggest` together with `--workspace`; it prints
+the plan of the builds `ablate` would run. `--workspace` cannot be combined with `-p`,
+`--feature` or `--bin`. With `--json` the output is `{"members": [{"package", "result",
+"skipped"}]}`: `result` is what the same command prints for one package, `null` for a skipped
+member, whose `skipped` holds the reason. Each member is measured on its own, so a feature
+that is a candidate in one member says nothing about the same-named feature in another.
 
 ## `diff`: did this change make the build bigger or slower?
 

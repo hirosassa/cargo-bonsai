@@ -16,6 +16,7 @@ use crate::cargo_messages::BuiltUnit;
 use crate::cargo_metadata::{self, FeatureMap};
 use crate::symbols;
 use crate::timings::{self, Timings};
+use crate::workspace::{Member, Status, Workspace};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -41,7 +42,7 @@ pub enum Error {
     Overflow,
 }
 
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Clone, clap::Args)]
 pub struct AblateOptions {
     #[command(flatten)]
     pub options: TimeOptions,
@@ -54,6 +55,9 @@ pub struct AblateOptions {
     /// List the builds that would run, without running them
     #[arg(long)]
     pub plan: bool,
+    /// Examine every member of the workspace, one after the other, instead of one package
+    #[arg(long, conflicts_with_all = ["package", "feature", "bin"])]
+    pub workspace: bool,
 }
 
 /// The features a build with these flags asks for by name: the requested ones and
@@ -527,6 +531,57 @@ pub fn run(options: &AblateOptions, progress: &mut dyn FnMut(&str)) -> Result<Ab
     })
 }
 
+/// A member with no enabled feature has nothing to measure: it is left out rather than
+/// failing the whole workspace.
+fn entry_of<T>(result: Result<T, Error>) -> Result<Status<T>, Error> {
+    match result {
+        Ok(value) => Ok(Status::Done(value)),
+        Err(Error::NothingToRemove) => {
+            Ok(Status::Skipped("no enabled feature to remove".to_owned()))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Runs `f` for each workspace member as if `-p <member>` had been given.
+fn per_member<T>(
+    options: &AblateOptions,
+    mut f: impl FnMut(&AblateOptions) -> Result<T, Error>,
+) -> Result<Workspace<T>, Error> {
+    let mut members = Vec::new();
+    for package in cargo_metadata::members(&options.options.build)? {
+        let mut one = options.clone();
+        one.options.build.package = vec![package.clone()];
+        members.push(Member {
+            package,
+            status: entry_of(f(&one))?,
+        });
+    }
+    Ok(Workspace { members })
+}
+
+/// [`run`] for every member of the workspace. `progress` is told which member each step is for.
+///
+/// # Errors
+/// Fails when any member's `run` does, except for members with nothing to remove.
+pub fn run_workspace(
+    options: &AblateOptions,
+    progress: &mut dyn FnMut(&str),
+) -> Result<Workspace<Ablation>, Error> {
+    per_member(options, |one| {
+        let member = one.options.build.package.join(",");
+        run(one, &mut |step| progress(&format!("{member}: {step}")))
+    })
+}
+
+/// [`plan`] for every member of the workspace.
+///
+/// # Errors
+/// Fails when any member's `plan` does, except for members with nothing to remove.
+pub fn plan_workspace(options: &AblateOptions) -> Result<Workspace<Plan>, Error> {
+    per_member(options, plan)
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test code")]
 mod tests {
@@ -572,6 +627,19 @@ mod tests {
             ("full", &["net", "std"]),
             ("tokio", &["dep:tokio"]),
         ])
+    }
+
+    #[test]
+    fn a_member_with_nothing_to_remove_is_skipped_but_other_errors_stop_the_run() {
+        assert_eq!(
+            entry_of::<u8>(Err(Error::NothingToRemove)).unwrap(),
+            Status::Skipped("no enabled feature to remove".to_owned())
+        );
+        assert_eq!(entry_of(Ok(3)).unwrap(), Status::Done(3));
+        assert!(matches!(
+            entry_of::<u8>(Err(Error::UnknownFeature("x".to_owned()))),
+            Err(Error::UnknownFeature(_))
+        ));
     }
 
     #[test]
