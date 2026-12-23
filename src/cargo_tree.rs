@@ -49,6 +49,17 @@ pub fn run_forward(build: &BuildSelection, with_dev: bool) -> Result<String, Car
     tree(&["-e", edges], build)
 }
 
+/// [`run_forward`] over every member of the workspace.
+///
+/// # Errors
+/// Fails when cargo cannot be run or exits unsuccessfully.
+pub fn run_forward_workspace(build: &BuildSelection, with_dev: bool) -> Result<String, CargoError> {
+    let mut build = build.clone();
+    build.package.clear();
+    let edges = if with_dev { "all" } else { "no-dev" };
+    tree(&["--workspace", "-e", edges], &build)
+}
+
 fn tree(args: &[&str], build: &BuildSelection) -> Result<String, CargoError> {
     let mut cmd = cargo();
     cmd.args(["tree", "--prefix", "depth"]).args(args);

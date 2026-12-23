@@ -10,6 +10,7 @@ pub mod cost;
 pub mod dep_graph;
 pub mod detail;
 pub mod diff;
+pub mod duplicates;
 pub mod json;
 pub mod lines;
 pub mod suggest;
