@@ -315,10 +315,13 @@ impl Verdict {
 #[must_use]
 pub fn check(diff: &Diff, gate: Gate) -> Verdict {
     let mut violations = Vec::new();
-    if let Some(increase) = diff.total.delta.bytes
-        && increase > 0
-        && increase.unsigned_abs() > gate.max_bytes
-    {
+    // No let chains: they need Rust 1.88 and the MSRV is 1.87.
+    let size_increase = diff
+        .total
+        .delta
+        .bytes
+        .filter(|increase| *increase > 0 && increase.unsigned_abs() > gate.max_bytes);
+    if let Some(increase) = size_increase {
         violations.push(Violation::Size {
             increase,
             allowed: gate.max_bytes,
