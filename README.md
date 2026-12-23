@@ -217,8 +217,8 @@ cargo bonsai --json report --release | jq '.dependencies[0]'
   crate its name says, so generic code is charged to whoever instantiates it, and
   `std`/`core`/`alloc`, C code and the like are reported as *not attributed*. Crates that
   appear in several versions are not split between them.
-- A crate whose library name differs from its package name (for example `serde_yml`,
-  whose library is `serde_yaml`) is reported as 0 B. `why` takes the library name.
+- `why` takes a symbol's library name, which can differ from the package name (for
+  example `serde_yml`, whose library is `serde_yaml`).
 - Times are wall-clock sums over units that run in parallel: a guide to where to look,
   not a promise of how much faster a build will get.
 - A debug build is the default. Pass `--release` when the sizes matter.
