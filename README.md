@@ -214,6 +214,15 @@ Same options as `unused`. Each saving was measured on its own; the savings of se
 overlap and do not add up. As with `unused`, run your tests after an edit. `--json` adds the
 edits as `proposals[].changes` with a `kind` field.
 
+`suggest` builds one package at a time, so it cannot see another workspace member that
+switches the same feature on. It therefore also asks `cargo tree --workspace` (cargo's own
+resolution, nothing re-derived) who enables each candidate, and lists the ones another member
+keeps on, with what does it (`consumer feature "fast"`, or just `consumer` when it declares
+the feature on its dependency). The edit is still proposed, but a build of the whole
+workspace keeps the feature until that member changes too, so the saving will not show
+there. `--json` carries this as `kept_on: [{"feature", "by"}]`; it works with `-p` and with
+`--workspace` alike.
+
 ## `--workspace`: every member at once
 
 `ablate`, `unused` and `suggest` examine one package, so a workspace needs `-p`. With

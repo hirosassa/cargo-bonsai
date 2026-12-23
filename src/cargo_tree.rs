@@ -24,6 +24,22 @@ pub fn run(spec: &str, options: &TreeOptions) -> Result<String, CargoError> {
     tree(&["-e", edges, "--invert", spec], &options.build)
 }
 
+/// [`run`] over the whole workspace instead of the selected packages, so that what other
+/// members enable shows up too (a build of one package never sees them).
+///
+/// # Errors
+/// Fails when cargo cannot be run or exits unsuccessfully.
+pub fn run_workspace(spec: &str, options: &TreeOptions) -> Result<String, CargoError> {
+    let mut build = options.build.clone();
+    build.package.clear();
+    let edges = if options.with_dev {
+        "features"
+    } else {
+        "features,no-dev"
+    };
+    tree(&["--workspace", "-e", edges, "--invert", spec], &build)
+}
+
 /// Runs `cargo tree -e no-dev --prefix depth`: what the build depends on, top-down.
 ///
 /// # Errors

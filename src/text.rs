@@ -476,6 +476,18 @@ pub fn suggest(result: &Suggestions) -> String {
             out.push_str(&change_line(change));
         }
     }
+    if !result.kept_on.is_empty() {
+        out.push_str(
+            "Also switched on by other workspace members, so a build of the whole workspace keeps these on:\n",
+        );
+        for kept in &result.kept_on {
+            out.push_str("  ");
+            out.push_str(&kept.feature);
+            out.push_str(": ");
+            out.push_str(&kept.by.join(", "));
+            out.push('\n');
+        }
+    }
     let mut skipped = Vec::new();
     if result.other_package > 0 {
         skipped.push(format!(
@@ -848,6 +860,7 @@ mod tests {
                     },
                 },
             ],
+            kept_on: Vec::new(),
             other_package: 2,
             untraced: 1,
             required: 0,
@@ -917,6 +930,23 @@ mod tests {
 
         assert!(
             out.ends_with("3 builds across 2 members (nothing was built).\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn suggestions_name_what_keeps_a_feature_on_in_the_workspace() {
+        let mut result = sample_suggestions();
+        result.kept_on = vec![crate::suggest::KeptOn {
+            feature: "tls".to_owned(),
+            by: vec!["consumer feature \"fast\"".to_owned()],
+        }];
+
+        let out = suggest(&result);
+
+        assert!(
+            out.contains("other workspace members")
+                && out.contains("  tls: consumer feature \"fast\"\n"),
             "{out}"
         );
     }

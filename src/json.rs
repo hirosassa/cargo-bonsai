@@ -611,6 +611,13 @@ struct Proposal {
 }
 
 #[derive(Serialize)]
+struct KeptOn {
+    feature: String,
+    /// What enables it from another package, e.g. `consumer feature "fast"`.
+    by: Vec<String>,
+}
+
+#[derive(Serialize)]
 struct NotProposed {
     /// Switched on by another package, so this manifest cannot turn them off.
     other_package: usize,
@@ -623,6 +630,9 @@ struct SuggestReport {
     package: String,
     baseline_bytes: Option<u64>,
     proposals: Vec<Proposal>,
+    /// Candidates that other workspace members also switch on: a whole-workspace build keeps
+    /// them even after the edit.
+    kept_on: Vec<KeptOn>,
     not_proposed: NotProposed,
     note: String,
 }
@@ -667,6 +677,14 @@ fn suggest_report(result: &Suggestions) -> SuggestReport {
                 size_saved_bytes: p.delta.bytes,
                 time_saved_seconds: rounded(p.delta.seconds),
                 removed_crates: p.delta.removed_crates.clone(),
+            })
+            .collect(),
+        kept_on: result
+            .kept_on
+            .iter()
+            .map(|k| KeptOn {
+                feature: k.feature.clone(),
+                by: k.by.clone(),
             })
             .collect(),
         not_proposed: NotProposed {
@@ -884,6 +902,7 @@ mod tests {
                     },
                 },
             ],
+            kept_on: Vec::new(),
             other_package: 2,
             untraced: 1,
             required: 0,
@@ -923,6 +942,22 @@ mod tests {
         assert_eq!(members[1]["package"], "empty");
         assert_eq!(members[1]["result"], Value::Null);
         assert_eq!(members[1]["skipped"], "no enabled feature to remove");
+    }
+
+    #[test]
+    fn suggestions_list_what_keeps_a_feature_on_in_the_workspace() {
+        let mut result = sample_suggestions();
+        result.kept_on = vec![crate::suggest::KeptOn {
+            feature: "tls".to_owned(),
+            by: vec!["consumer feature \"fast\"".to_owned()],
+        }];
+
+        let value: Value = serde_json::from_str(&suggest(&result).unwrap()).unwrap();
+
+        assert_eq!(
+            value["kept_on"],
+            json!([{"feature": "tls", "by": ["consumer feature \"fast\""]}])
+        );
     }
 
     fn sample_unused() -> crate::unused::Unused {
