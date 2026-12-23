@@ -12,6 +12,7 @@ pub mod detail;
 pub mod diff;
 pub mod json;
 pub mod lines;
+pub mod suggest;
 pub mod symbols;
 pub mod text;
 pub mod timings;

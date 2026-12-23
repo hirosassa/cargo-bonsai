@@ -222,19 +222,18 @@ pub enum Error {
     UndefinedNode(String),
 }
 
-/// Finds the shortest chain explaining why `feature` of `package` is enabled.
-/// `package` is a crate name, optionally `name@version`.
-///
-/// # Errors
-/// Fails when the package or feature is not in the graph, the package is ambiguous, or no
-/// root cause can be reached.
-pub fn explain(graph: &EnablerGraph, package: &str, feature: &str) -> Result<Chain, Error> {
+/// The node of `feature` under the single queried package matching `package`.
+fn feature_node<'g>(
+    graph: &'g EnablerGraph,
+    package: &str,
+    feature: &str,
+) -> Result<&'g NodeId, Error> {
     let top = match graph.tops_matching(package).as_slice() {
         [only] => only.id.clone(),
         [] => return Err(Error::UnknownPackage(package.to_owned())),
         _ => return Err(Error::AmbiguousPackage(package.to_owned())),
     };
-    let start = graph
+    graph
         .enablers_of(&top)
         .iter()
         .find(|id| {
@@ -246,7 +245,53 @@ pub fn explain(graph: &EnablerGraph, package: &str, feature: &str) -> Result<Cha
         .ok_or_else(|| Error::FeatureNotEnabled {
             package: package.to_owned(),
             feature: feature.to_owned(),
-        })?;
+        })
+}
+
+/// What switches a feature on, one step up: no search for a root cause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enablers {
+    /// The feature itself was asked for on the command line (`default` counts).
+    pub requested: bool,
+    /// The features and packages that enable it directly.
+    pub nodes: Vec<Node>,
+}
+
+/// The direct enablers of `feature` of `package`.
+///
+/// # Errors
+/// Fails when the package or feature is not in the graph, or the package is ambiguous.
+pub fn enablers(graph: &EnablerGraph, package: &str, feature: &str) -> Result<Enablers, Error> {
+    let id = feature_node(graph, package, feature)?;
+    let node = graph
+        .nodes
+        .get(id)
+        .ok_or_else(|| Error::UndefinedNode(id.to_string()))?;
+    let nodes = graph
+        .enablers_of(id)
+        .iter()
+        .map(|up| {
+            graph
+                .nodes
+                .get(up)
+                .cloned()
+                .ok_or_else(|| Error::UndefinedNode(up.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Enablers {
+        requested: node.requested,
+        nodes,
+    })
+}
+
+/// Finds the shortest chain explaining why `feature` of `package` is enabled.
+/// `package` is a crate name, optionally `name@version`.
+///
+/// # Errors
+/// Fails when the package or feature is not in the graph, the package is ambiguous, or no
+/// root cause can be reached.
+pub fn explain(graph: &EnablerGraph, package: &str, feature: &str) -> Result<Chain, Error> {
+    let start = feature_node(graph, package, feature)?;
 
     // Breadth-first up the enabler edges. The root cause is a node the user asked for on
     // the command line, or one that nothing enables.
@@ -301,6 +346,45 @@ mod tests {
 
     fn labels(chain: &Chain) -> Vec<String> {
         chain.nodes.iter().map(|n| n.id.to_string()).collect()
+    }
+
+    #[test]
+    fn enablers_are_the_direct_ones_and_flag_a_command_line_feature() {
+        let graph = parse(
+            "0app v0.1.0 (/p/app)\n\
+             1app feature \"dep\"\n\
+             2app feature \"extra\"\n\
+             3app feature \"default\" (command-line)\n\
+             1app feature \"std\" (command-line)\n",
+        )
+        .unwrap();
+
+        let dep = enablers(&graph, "app", "dep").unwrap();
+        let std = enablers(&graph, "app", "std").unwrap();
+
+        assert!(!dep.requested);
+        assert_eq!(
+            dep.nodes
+                .iter()
+                .map(|n| n.id.to_string())
+                .collect::<Vec<_>>(),
+            vec!["app v0.1.0 (/p/app) feature \"extra\""]
+        );
+        assert!(std.requested);
+        assert_eq!(std.nodes, Vec::new());
+    }
+
+    #[test]
+    fn enablers_of_a_feature_that_is_not_enabled_is_an_error() {
+        let graph = parse("0app v0.1.0 (/p/app)\n1app feature \"a\" (command-line)\n").unwrap();
+
+        assert_eq!(
+            enablers(&graph, "app", "b"),
+            Err(Error::FeatureNotEnabled {
+                package: "app".to_owned(),
+                feature: "b".to_owned()
+            })
+        );
     }
 
     #[test]

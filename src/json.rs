@@ -10,6 +10,7 @@ use crate::breakdown::Breakdown;
 use crate::cost::Cost;
 use crate::detail::Detail;
 use crate::diff::{self, Diff, Kind, Verdict};
+use crate::suggest::{self, Suggestions};
 use crate::symbols;
 use crate::timings::Timings;
 use crate::tree::Chain;
@@ -503,6 +504,97 @@ pub fn unused(result: &Unused) -> Result<String, serde_json::Error> {
     })
 }
 
+/// One edit. `kind` says which of the other fields are set.
+#[derive(Serialize)]
+struct SuggestedChange {
+    /// `remove_from_feature`, `drop_from_features_flag` or `no_default_features`.
+    kind: &'static str,
+    /// `remove_from_feature`: the `[features]` entry to edit, and what its list becomes.
+    owner: Option<String>,
+    entry: Option<String>,
+    remaining: Option<Vec<String>>,
+    /// `drop_from_features_flag`: the feature to stop passing.
+    feature: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Proposal {
+    feature: String,
+    changes: Vec<SuggestedChange>,
+    size_saved_bytes: Option<i64>,
+    time_saved_seconds: f64,
+    removed_crates: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct NotProposed {
+    /// Switched on by another package, so this manifest cannot turn them off.
+    other_package: usize,
+    /// Their enabler was not found in the manifest or in `cargo tree`.
+    untraced: usize,
+}
+
+#[derive(Serialize)]
+struct SuggestReport {
+    package: String,
+    baseline_bytes: Option<u64>,
+    proposals: Vec<Proposal>,
+    not_proposed: NotProposed,
+    note: String,
+}
+
+fn suggested_change(change: &suggest::Change) -> SuggestedChange {
+    let empty = |kind| SuggestedChange {
+        kind,
+        owner: None,
+        entry: None,
+        remaining: None,
+        feature: None,
+    };
+    match change {
+        suggest::Change::RemoveFromFeature {
+            owner,
+            entry,
+            remaining,
+        } => SuggestedChange {
+            owner: Some(owner.clone()),
+            entry: Some(entry.clone()),
+            remaining: Some(remaining.clone()),
+            ..empty("remove_from_feature")
+        },
+        suggest::Change::DropFromFeaturesFlag { feature } => SuggestedChange {
+            feature: Some(feature.clone()),
+            ..empty("drop_from_features_flag")
+        },
+        suggest::Change::NoDefaultFeatures => empty("no_default_features"),
+    }
+}
+
+/// # Errors
+/// Fails only if serialisation does.
+pub fn suggest(result: &Suggestions) -> Result<String, serde_json::Error> {
+    to_string(&SuggestReport {
+        package: result.package.clone(),
+        baseline_bytes: result.baseline_bytes,
+        proposals: result
+            .proposals
+            .iter()
+            .map(|p| Proposal {
+                feature: p.feature.clone(),
+                changes: p.changes.iter().map(suggested_change).collect(),
+                size_saved_bytes: p.delta.bytes,
+                time_saved_seconds: rounded(p.delta.seconds),
+                removed_crates: p.delta.removed_crates.clone(),
+            })
+            .collect(),
+        not_proposed: NotProposed {
+            other_package: result.other_package,
+            untraced: result.untraced,
+        },
+        note: suggest::NOTES.join(" "),
+    })
+}
+
 #[derive(Serialize)]
 struct Measured {
     seconds: f64,
@@ -666,6 +758,50 @@ mod tests {
     use crate::breakdown::breakdown;
     use crate::dep_graph::parse;
     use crate::test_support::timings_of;
+
+    fn sample_suggestions() -> crate::suggest::Suggestions {
+        use crate::ablate::Delta;
+        use crate::suggest::{Change, Proposal, Suggestions};
+        Suggestions {
+            package: "app v0.1.0".to_owned(),
+            baseline_bytes: Some(4096),
+            proposals: vec![
+                Proposal {
+                    feature: "tls".to_owned(),
+                    changes: vec![Change::RemoveFromFeature {
+                        owner: "default".to_owned(),
+                        entry: "tls".to_owned(),
+                        remaining: vec!["std".to_owned()],
+                    }],
+                    delta: Delta {
+                        bytes: Some(2048),
+                        seconds: 1.5,
+                        removed_crates: vec!["rustls v0.23.0".to_owned()],
+                        crate_bytes: Vec::new(),
+                    },
+                },
+                Proposal {
+                    feature: "extra".to_owned(),
+                    changes: vec![
+                        Change::DropFromFeaturesFlag {
+                            feature: "extra".to_owned(),
+                        },
+                        Change::NoDefaultFeatures,
+                    ],
+                    delta: Delta {
+                        bytes: Some(64),
+                        seconds: 0.0,
+                        removed_crates: Vec::new(),
+                        crate_bytes: Vec::new(),
+                    },
+                },
+            ],
+            other_package: 2,
+            untraced: 1,
+            required: 0,
+            no_effect: 0,
+        }
+    }
 
     fn sample_unused() -> crate::unused::Unused {
         use crate::ablate::Delta;
@@ -999,5 +1135,39 @@ mod tests {
             json!([{"crate": "rustls", "bytes": 1536}, {"crate": "app", "bytes": 512}])
         );
         assert_eq!(value["candidates"][1]["also_removed"], json!(["default"]));
+    }
+
+    #[test]
+    fn suggest_json_has_the_pinned_schema() {
+        let value = parsed(&suggest(&sample_suggestions()).unwrap());
+
+        assert_eq!(value["package"], "app v0.1.0");
+        assert_eq!(
+            value["not_proposed"],
+            json!({"other_package": 2, "untraced": 1})
+        );
+        assert!(
+            value["note"]
+                .as_str()
+                .unwrap()
+                .contains("Nothing was changed")
+        );
+        let tls = &value["proposals"][0];
+        assert_eq!(tls["feature"], "tls");
+        assert_eq!(tls["size_saved_bytes"], 2048);
+        assert_eq!(tls["time_saved_seconds"], 1.5);
+        assert_eq!(tls["removed_crates"], json!(["rustls v0.23.0"]));
+        assert_eq!(
+            tls["changes"],
+            json!([{"kind": "remove_from_feature", "owner": "default", "entry": "tls",
+                    "remaining": ["std"], "feature": null}])
+        );
+        let kinds: Vec<&str> = value["proposals"][1]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["drop_from_features_flag", "no_default_features"]);
     }
 }

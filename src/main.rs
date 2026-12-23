@@ -15,6 +15,7 @@ use cargo_bonsai::detail::Detail;
 use cargo_bonsai::diff::{self, Gate};
 use cargo_bonsai::json;
 use cargo_bonsai::lines;
+use cargo_bonsai::suggest;
 use cargo_bonsai::symbols;
 use cargo_bonsai::text;
 use cargo_bonsai::timings;
@@ -95,6 +96,12 @@ enum Command {
         #[command(flatten)]
         options: AblateOptions,
     },
+    /// Show the Cargo.toml edits that would switch off each unused feature (changes nothing)
+    #[command(mut_arg("plan", |arg| arg.hide(true)))]
+    Suggest {
+        #[command(flatten)]
+        options: AblateOptions,
+    },
     /// Compare two `report --json` outputs and show what grew or shrank
     Diff {
         /// `report --json` output of the baseline (e.g. from main)
@@ -150,6 +157,7 @@ enum Outcome {
     Ablate(ablate::Ablation),
     AblatePlan(ablate::Plan),
     Unused(unused::Unused),
+    Suggest(suggest::Suggestions),
     Diff(diff::Diff, Option<diff::Verdict>, usize),
 }
 
@@ -209,6 +217,10 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             let ablation = ablate::run(&options, &mut |step| eprintln!("building {step}..."))?;
             Ok(Outcome::Unused(unused::find(ablation)))
         }
+        Command::Suggest { options } if options.plan => Err(
+            "`suggest` has no --plan; use `ablate --plan` to list the builds it would run".into(),
+        ),
+        Command::Suggest { options } => run_suggest(&options),
         Command::Diff {
             base,
             head,
@@ -288,6 +300,34 @@ fn run_report(
     ))
 }
 
+fn run_suggest(options: &AblateOptions) -> Result<Outcome, Box<dyn Error>> {
+    let build = &options.options.build;
+    let features = cargo_metadata::own_features(build)?;
+    let ablation = ablate::run(options, &mut |step| eprintln!("building {step}..."))?;
+    let unused = unused::find(ablation);
+    // One `cargo tree` for every candidate: it is cargo's own answer to who enables what.
+    let tree_options = TreeOptions {
+        build: build.clone(),
+        with_dev: false,
+    };
+    let graph = tree::parse(&cargo_tree::run(&features.package, &tree_options)?)?;
+    let enablers = unused
+        .candidates
+        .iter()
+        .map(|c| {
+            (
+                c.feature.clone(),
+                tree::enablers(&graph, &features.package, &c.feature).ok(),
+            )
+        })
+        .collect();
+    Ok(Outcome::Suggest(suggest::suggest(
+        unused,
+        &enablers,
+        &features.features,
+    )))
+}
+
 fn run_diff(
     base: &Path,
     head: &Path,
@@ -333,6 +373,8 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
         (Outcome::AblatePlan(plan), true) => json::ablate_plan(plan),
         (Outcome::Unused(result), false) => Ok(text::unused(result)),
         (Outcome::Unused(result), true) => json::unused(result),
+        (Outcome::Suggest(result), false) => Ok(text::suggest(result)),
+        (Outcome::Suggest(result), true) => json::suggest(result),
         (Outcome::Diff(result, verdict, top), false) => {
             Ok(text::diff(result, verdict.as_ref(), *top))
         }
