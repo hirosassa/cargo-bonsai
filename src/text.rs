@@ -6,6 +6,7 @@ use crate::cost::Cost;
 use crate::detail::Detail;
 use crate::diff::{DependencyChange, Diff, Kind, Verdict, Violation};
 use crate::lines::FileSizes;
+use crate::suggest::{self, Change, Suggestions};
 use crate::symbols;
 use crate::timings::{Timings, Unit};
 use crate::tree::Chain;
@@ -367,6 +368,81 @@ pub fn unused(result: &Unused) -> String {
     out
 }
 
+fn quoted_list(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|item| format!("\"{item}\"")).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+fn change_line(change: &Change) -> String {
+    match change {
+        Change::RemoveFromFeature {
+            owner,
+            entry,
+            remaining,
+        } => format!(
+            "  [features] remove \"{entry}\" from `{owner}`: {owner} = {}\n",
+            quoted_list(remaining)
+        ),
+        Change::DropFromFeaturesFlag { feature } => {
+            format!("  stop passing `{feature}` with --features\n")
+        }
+        Change::NoDefaultFeatures => {
+            "  build with --no-default-features (dependents: `default-features = false`)\n"
+                .to_owned()
+        }
+    }
+}
+
+/// Renders the edits that would switch off each unused feature, and what each saves.
+#[must_use]
+pub fn suggest(result: &Suggestions) -> String {
+    let mut out = if result.proposals.is_empty() {
+        format!("No edits to suggest for {}.\n", result.package)
+    } else {
+        format!(
+            "{} edits to try for {} (nothing was changed):\n",
+            result.proposals.len(),
+            result.package
+        )
+    };
+    for proposal in &result.proposals {
+        let size = proposal
+            .delta
+            .bytes
+            .map_or_else(String::new, |bytes| format!("{}, ", signed_bytes(bytes)));
+        let heading = format!(
+            "{}: saves {size}{}s, {} crates gone\n",
+            proposal.feature,
+            signed_seconds(proposal.delta.seconds),
+            proposal.delta.removed_crates.len()
+        );
+        out.push_str(&heading);
+        for change in &proposal.changes {
+            out.push_str(&change_line(change));
+        }
+    }
+    let mut skipped = Vec::new();
+    if result.other_package > 0 {
+        skipped.push(format!(
+            "{} switched on by another package (not fixable in this manifest)",
+            result.other_package
+        ));
+    }
+    if result.untraced > 0 {
+        skipped.push(format!("{} whose enabler was not found", result.untraced));
+    }
+    if !skipped.is_empty() {
+        out.push_str("No edit for: ");
+        out.push_str(&skipped.join("; "));
+        out.push_str(".\n");
+    }
+    for note in suggest::NOTES {
+        out.push_str(note);
+        out.push('\n');
+    }
+    out
+}
+
 fn render_row(row: &Row, with_sizes: bool) -> String {
     let Cost {
         seconds: excl,
@@ -679,6 +755,50 @@ pub fn diff(diff: &Diff, verdict: Option<&Verdict>, top: usize) -> String {
 mod tests {
     use super::*;
     use crate::test_support::timings_of;
+
+    fn sample_suggestions() -> crate::suggest::Suggestions {
+        use crate::ablate::Delta;
+        use crate::suggest::{Change, Proposal, Suggestions};
+        Suggestions {
+            package: "app v0.1.0".to_owned(),
+            baseline_bytes: Some(4096),
+            proposals: vec![
+                Proposal {
+                    feature: "tls".to_owned(),
+                    changes: vec![Change::RemoveFromFeature {
+                        owner: "default".to_owned(),
+                        entry: "tls".to_owned(),
+                        remaining: vec!["std".to_owned()],
+                    }],
+                    delta: Delta {
+                        bytes: Some(2048),
+                        seconds: 1.5,
+                        removed_crates: vec!["rustls v0.23.0".to_owned()],
+                        crate_bytes: Vec::new(),
+                    },
+                },
+                Proposal {
+                    feature: "extra".to_owned(),
+                    changes: vec![
+                        Change::DropFromFeaturesFlag {
+                            feature: "extra".to_owned(),
+                        },
+                        Change::NoDefaultFeatures,
+                    ],
+                    delta: Delta {
+                        bytes: Some(64),
+                        seconds: 0.0,
+                        removed_crates: Vec::new(),
+                        crate_bytes: Vec::new(),
+                    },
+                },
+            ],
+            other_package: 2,
+            untraced: 1,
+            required: 0,
+            no_effect: 0,
+        }
+    }
 
     fn sample_unused() -> crate::unused::Unused {
         use crate::ablate::Delta;
@@ -1128,5 +1248,40 @@ Times are wall-clock from a single measurement: treat them as a rough guide.
         );
         assert!(!text.contains("Not listed"), "{text}");
         assert!(text.contains("treat these as candidates"), "{text}");
+    }
+
+    #[test]
+    fn suggest_lists_each_edit_with_its_saving_and_what_was_skipped() {
+        let text = suggest(&sample_suggestions());
+
+        let expected = "\
+2 edits to try for app v0.1.0 (nothing was changed):
+tls: saves 2.0 KiB, 1.50s, 1 crates gone
+  [features] remove \"tls\" from `default`: default = [\"std\"]
+extra: saves 64 B, 0.00s, 0 crates gone
+  stop passing `extra` with --features
+  build with --no-default-features (dependents: `default-features = false`)
+No edit for: 2 switched on by another package (not fixable in this manifest); 1 whose enabler was not found.
+Nothing was changed: these are edits to try. Each saving was measured on its own, so the savings of several edits overlap and do not add up.
+Run your tests after an edit: a build that passes does not prove the feature is unused.
+";
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn suggest_without_proposals_still_carries_the_caveats() {
+        let mut result = sample_suggestions();
+        result.proposals.clear();
+        result.other_package = 0;
+        result.untraced = 0;
+
+        let text = suggest(&result);
+
+        assert!(
+            text.starts_with("No edits to suggest for app v0.1.0.\n"),
+            "{text}"
+        );
+        assert!(!text.contains("No edit for"), "{text}");
+        assert!(text.contains("Run your tests"), "{text}");
     }
 }

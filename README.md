@@ -10,6 +10,7 @@ cargo bonsai report                       what does each direct dependency cost?
 cargo bonsai why <symbol>                 what keeps this symbol in the binary?
 cargo bonsai ablate -p <crate>            what does each feature of a crate cost?
 cargo bonsai unused -p <crate>            which features can probably go?
+cargo bonsai suggest -p <crate>           which edits would switch them off?
 ```
 
 Rust has no tree shaking of the kind JavaScript bundlers do: a dependency you merely
@@ -184,6 +185,33 @@ A build that still passes does not prove a feature is unused: `cfg(feature)` can
 behaviour and tests can fail, so treat the list as candidates and run your tests without
 each one. `--json` adds `candidates`, `skipped` and a `note` with this caveat. The same
 limits as `ablate` apply: features written into a dependency declaration are not switched.
+
+## `suggest`: which edits switch them off?
+
+```
+$ cargo bonsai suggest -p mycrate --release
+2 edits to try for mycrate v0.1.0 (nothing was changed):
+tls: saves 412.3 KiB, 14.20s, 9 crates gone
+  [features] remove "tls" from `default`: default = ["std"]
+json: saves 88.0 KiB, 2.10s, 2 crates gone
+  stop passing `json` with --features
+```
+
+`suggest` takes what `unused` found and says what to edit for each feature, next to the
+saving `ablate` measured for it. Nothing is written: it only prints. The edit comes from who
+switches the feature on, as `cargo tree` resolves it:
+
+- another feature lists it: remove that entry from the `[features]` list (the list as it
+  would read afterwards is shown; several lists mean several edits, and all are needed);
+- you pass it with `--features`: stop passing it;
+- it is `default` itself: build with `--no-default-features`, or have dependents declare
+  `default-features = false`.
+
+A feature that another package switches on (feature unification) cannot be turned off in
+this manifest, so it only appears as a count, as do features whose enabler was not found.
+Same options as `unused`. Each saving was measured on its own; the savings of several edits
+overlap and do not add up. As with `unused`, run your tests after an edit. `--json` adds the
+edits as `proposals[].changes` with a `kind` field.
 
 ## `diff`: did this change make the build bigger or slower?
 
