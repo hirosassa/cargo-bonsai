@@ -5,7 +5,7 @@ use crate::breakdown::{Breakdown, Row};
 use crate::cost::Cost;
 use crate::detail::Detail;
 use crate::diff::{DependencyChange, Diff, Kind, Verdict, Violation};
-use crate::duplicates::{self, DuplicateCrate, Duplicates, Unify, VersionUse};
+use crate::duplicates::{self, DuplicateCrate, Duplicates, Saving, Unify, VersionUse};
 use crate::lines::FileSizes;
 use crate::suggest::{self, Change, Suggestions};
 use crate::symbols;
@@ -271,9 +271,12 @@ pub fn duplicate_versions(result: &Duplicates, top: usize) -> String {
         return "No crate is built in more than one version.\n".to_owned();
     }
     let mut out = format!(
-        "{} crates are built in several versions; unifying them would drop {} packages.\n",
+        "{} crates are built in several versions; unifying them would drop {} packages{}.\n",
         result.crates.len(),
-        result.extra_versions()
+        result.extra_versions(),
+        result
+            .saving
+            .map_or_else(String::new, |s| format!(" (about {})", saving_text(s))),
     );
     for krate in result.crates.iter().take(top) {
         out.push('\n');
@@ -288,11 +291,25 @@ pub fn duplicate_versions(result: &Duplicates, top: usize) -> String {
     out.push('\n');
     out.push_str(duplicates::SIZE_NOTE);
     out.push('\n');
+    if result.saving.is_some() {
+        out.push_str(duplicates::TIME_NOTE);
+        out.push('\n');
+    }
     out
 }
 
+/// `1.23s, 2 packages`.
+fn saving_text(saving: Saving) -> String {
+    format!("{:.2}s, {} packages", saving.seconds, saving.crates)
+}
+
 fn duplicate_crate(krate: &DuplicateCrate) -> String {
-    let mut out = format!("{}: {} versions\n", krate.name, krate.versions.len());
+    let mut out = format!("{}: {} versions", krate.name, krate.versions.len());
+    if let Some(saving) = krate.saving {
+        let part = format!(", unifying saves about {}", saving_text(saving));
+        out.push_str(&part);
+    }
+    out.push('\n');
     let target = krate
         .target()
         .map(|p| p.version.as_str())
@@ -331,7 +348,18 @@ fn duplicate_version(name: &str, target: &str, version: &VersionUse) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(" -> ");
-    format!("  {package}  [{verdict}]\n    pulled in by: {parents}\n    path: {path}\n")
+    let mut out =
+        format!("  {package}  [{verdict}]\n    pulled in by: {parents}\n    path: {path}\n");
+    if let Some(time) = version.time {
+        let mut line = format!("    compile time: {:.2}s", time.seconds);
+        if let Some(saving) = time.saving {
+            let part = format!("; dropping it saves about {}", saving_text(saving));
+            line.push_str(&part);
+        }
+        line.push('\n');
+        out.push_str(&line);
+    }
+    out
 }
 
 /// Renders what each feature costs, the one that saves the most size first.
@@ -1515,6 +1543,48 @@ Times are wall-clock sums that overlap in parallel builds: a rough guide, not a 
             out.ends_with(&format!("{}\n", crate::duplicates::SIZE_NOTE)),
             "{out}"
         );
+    }
+
+    #[test]
+    fn duplicate_versions_with_time_shows_time_and_savings_and_the_caveat() {
+        let graph = crate::dep_graph::parse(
+            "0app v0.1.0\n1a v1.0.0\n2x v1.0.0\n3old v1.0.0\n1b v1.0.0\n2x v2.0.0\n",
+        )
+        .unwrap();
+        let mut result = crate::duplicates::find(&graph);
+        result.add_times(&graph, |p| match p.name.as_str() {
+            "x" if p.version == "1.0.0" => 1.5,
+            "old" => 2.0,
+            _ => 0.25,
+        });
+
+        let out = duplicate_versions(&result, 5);
+
+        assert!(
+            out.contains("would drop 1 packages (about 3.50s, 2 packages).\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("x: 2 versions, unifying saves about 3.50s, 2 packages\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("    compile time: 1.50s; dropping it saves about 3.50s, 2 packages\n"),
+            "{out}"
+        );
+        assert!(out.contains("    compile time: 0.25s\n"), "{out}");
+        assert!(
+            out.ends_with(&format!("{}\n", crate::duplicates::TIME_NOTE)),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn duplicate_versions_without_time_shows_no_times() {
+        let out = duplicate_versions(&duplicates_of("0app v0.1.0\n1x v1.0.0\n1x v2.0.0\n"), 5);
+
+        assert!(!out.contains("compile time"), "{out}");
+        assert!(!out.contains("wall-clock"), "{out}");
     }
 
     #[test]

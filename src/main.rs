@@ -130,17 +130,8 @@ enum Command {
         #[arg(long, value_name = "SECONDS", default_value_t = 0.0, requires = "fail_on_increase", value_parser = non_negative_seconds)]
         max_increase_seconds: f64,
     },
-    /// List crates built in several versions and who pulls each in (no build needed)
-    Versions {
-        /// How many crates to list, the ones with the most versions first
-        #[arg(long, default_value_t = 20)]
-        top: usize,
-        /// Examine every member of the workspace together
-        #[arg(long, conflicts_with = "package")]
-        workspace: bool,
-        #[command(flatten)]
-        build: BuildSelection,
-    },
+    /// List crates built in several versions and who pulls each in (a build only with --time)
+    Versions(VersionsArgs),
     /// Show the reference chain that keeps a symbol in the linked binary
     Why {
         /// Part of the symbol's demangled name, e.g. `serde_json::de::from_str`
@@ -148,6 +139,27 @@ enum Command {
         #[command(flatten)]
         options: WhyOptions,
     },
+}
+
+#[derive(Args)]
+struct VersionsArgs {
+    /// How many crates to list, the ones with the most versions first
+    #[arg(long, default_value_t = 20)]
+    top: usize,
+    /// Examine every member of the workspace together
+    #[arg(long, conflicts_with = "package")]
+    workspace: bool,
+    /// Also run a clean build and show each version's compile time and what unifying saves
+    #[arg(long)]
+    time: bool,
+    /// With `--time`, build in release mode
+    #[arg(long, requires = "time")]
+    release: bool,
+    /// With `--time`, number of parallel jobs (cargo's `-j`)
+    #[arg(short, long, requires = "time")]
+    jobs: Option<u32>,
+    #[command(flatten)]
+    build: BuildSelection,
 }
 
 /// What `report` sizes the binary by.
@@ -278,11 +290,7 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             });
             run_diff(&base, &head, top, gate)
         }
-        Command::Versions {
-            top,
-            workspace,
-            build,
-        } => run_versions(top, workspace, &build),
+        Command::Versions(args) => run_versions(args),
         Command::Why { symbol, options } => {
             cargo_why::ensure_supported()?;
             let built = cargo_why::build(&options)?;
@@ -348,20 +356,45 @@ fn run_report(
     ))
 }
 
-fn run_versions(
-    top: usize,
-    workspace: bool,
-    build: &BuildSelection,
-) -> Result<Outcome, Box<dyn Error>> {
+fn run_versions(args: VersionsArgs) -> Result<Outcome, Box<dyn Error>> {
+    let VersionsArgs {
+        top,
+        workspace,
+        time,
+        release,
+        jobs,
+        build,
+    } = args;
+    let timed = time.then(|| TimeOptions {
+        build: build.clone(),
+        release,
+        jobs,
+    });
+    let build = &build;
     let listing = if workspace {
         cargo_tree::run_forward_workspace(build, false)?
     } else {
         cargo_tree::run_forward(build, false)?
     };
-    Ok(Outcome::Versions(
-        duplicates::find(&dep_graph::parse(&listing)?),
-        top,
-    ))
+    let graph = dep_graph::parse(&listing)?;
+    let mut found = duplicates::find(&graph);
+    // The tree comes first: a typo in `-p` fails before a full build, and a build with
+    // nothing duplicated is not worth running.
+    if let Some(options) = timed.filter(|_| !found.crates.is_empty()) {
+        let html = if workspace {
+            cargo_build::run_workspace(&options)?
+        } else {
+            cargo_build::run(&options)?
+        };
+        let seconds = breakdown::seconds_by_package(&timings::parse(&html)?);
+        found.add_times(&graph, |p| {
+            seconds
+                .get(&(p.name.clone(), p.version.clone()))
+                .copied()
+                .unwrap_or(0.0)
+        });
+    }
+    Ok(Outcome::Versions(found, top))
 }
 
 fn report_progress(step: &str) {
