@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::ablate::{Ablation, Delta, Outcome};
+use crate::ablate::{Ablation, Delta, DepOrigin, Outcome};
 use crate::unification::KeptOn;
 
 /// Caveats that belong with every list of candidates, in text and JSON alike.
@@ -18,9 +18,11 @@ pub const NOTES: [&str; 2] = [
 /// A feature whose removal builds and saves size or drops crates.
 #[derive(Debug, PartialEq)]
 pub struct Candidate {
+    /// A feature of the package, or `dep/feature` for one written on a dependency.
     pub feature: String,
     pub also_removed: Vec<String>,
     pub delta: Delta,
+    pub dependency: Option<DepOrigin>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -69,6 +71,7 @@ pub fn find(ablation: Ablation) -> Unused {
                 feature: row.feature,
                 also_removed: row.also_removed,
                 delta,
+                dependency: row.dependency,
             }),
             Outcome::Built(_) => no_effect = no_effect.saturating_add(1),
         }
@@ -98,6 +101,7 @@ mod tests {
         Row {
             feature: feature.to_owned(),
             also_removed: Vec::new(),
+            dependency: None,
             outcome: Outcome::Built(Delta {
                 bytes,
                 seconds,
@@ -111,6 +115,7 @@ mod tests {
         Row {
             feature: feature.to_owned(),
             also_removed: Vec::new(),
+            dependency: None,
             outcome: Outcome::Failed("error: nope".to_owned()),
         }
     }
@@ -224,6 +229,27 @@ mod tests {
         assert_eq!(
             unused.candidates.first().map(|c| c.also_removed.clone()),
             Some(vec!["default".to_owned()])
+        );
+    }
+
+    #[test]
+    fn where_a_dependency_feature_was_written_is_kept() {
+        use crate::ablate::DepOrigin;
+        use crate::dep_features::Place;
+        let mut row = built("ext/heavy", Some(3), 0.0, &["leaf v0.1.0"]);
+        let origin = DepOrigin {
+            package: "ext".to_owned(),
+            key: "ext".to_owned(),
+            feature: "heavy".to_owned(),
+            places: vec![Place::WorkspaceRoot],
+        };
+        row.dependency = Some(origin.clone());
+
+        let unused = find(ablation(vec![row]));
+
+        assert_eq!(
+            unused.candidates.first().map(|c| c.dependency.clone()),
+            Some(Some(origin))
         );
     }
 }

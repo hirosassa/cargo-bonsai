@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use crate::ablate::Delta;
 use crate::cargo_metadata::FeatureMap;
+use crate::dep_features::Place;
 use crate::tree::{Enablers, NodeKind};
 use crate::unification::KeptOn;
 use crate::unused::Unused;
@@ -28,6 +29,15 @@ pub enum Change {
     },
     /// The feature is passed with `--features`; stop passing it.
     DropFromFeaturesFlag { feature: String },
+    /// Take `feature` out of the `features` of the dependency `key`. `in_member` is its own
+    /// declaration; `in_workspace_root` is `[workspace.dependencies]`, which every member that
+    /// inherits the dependency shares.
+    RemoveDependencyFeature {
+        key: String,
+        feature: String,
+        in_member: bool,
+        in_workspace_root: bool,
+    },
     /// `default` itself is requested: build with `--no-default-features`, or have dependents
     /// declare `default-features = false`.
     NoDefaultFeatures,
@@ -142,6 +152,21 @@ pub fn suggest(
     let mut other_package: usize = 0;
     let mut untraced: usize = 0;
     for candidate in unused.candidates {
+        // A feature written on a dependency is edited where it is written: no `cargo tree`
+        // needed, and it was found in the manifest when it was measured.
+        if let Some(origin) = candidate.dependency {
+            proposals.push(Proposal {
+                feature: candidate.feature,
+                changes: vec![Change::RemoveDependencyFeature {
+                    key: origin.key,
+                    feature: origin.feature,
+                    in_member: origin.places.contains(&Place::Member),
+                    in_workspace_root: origin.places.contains(&Place::WorkspaceRoot),
+                }],
+                delta: candidate.delta,
+            });
+            continue;
+        }
         let result = match enablers.get(&candidate.feature) {
             Some(Some(found)) => changes_for(&krate, &candidate.feature, found, features),
             _ => Err(Blocked::Untraced),
@@ -179,6 +204,7 @@ mod tests {
         Candidate {
             feature: feature.to_owned(),
             also_removed: Vec::new(),
+            dependency: None,
             delta: Delta {
                 bytes: Some(bytes),
                 seconds: 1.0,
@@ -383,5 +409,30 @@ mod tests {
         ))
         .unwrap();
         tree::enablers(&graph, "app", feature).ok()
+    }
+
+    #[test]
+    fn a_dependency_feature_is_edited_where_it_was_written_without_asking_cargo_tree() {
+        use crate::ablate::DepOrigin;
+        let mut dep = candidate("ext/heavy", 900);
+        dep.dependency = Some(DepOrigin {
+            package: "ext".to_owned(),
+            key: "ext".to_owned(),
+            feature: "heavy".to_owned(),
+            places: vec![Place::Member, Place::WorkspaceRoot],
+        });
+
+        let result = suggest(unused_of(vec![dep]), &BTreeMap::new(), &FeatureMap::new());
+
+        assert_eq!(result.untraced, 0);
+        assert_eq!(
+            result.proposals.first().map(|p| p.changes.clone()),
+            Some(vec![Change::RemoveDependencyFeature {
+                key: "ext".to_owned(),
+                feature: "heavy".to_owned(),
+                in_member: true,
+                in_workspace_root: true,
+            }])
+        );
     }
 }

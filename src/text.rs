@@ -170,6 +170,9 @@ pub fn ablate_plan(plan: &Plan) -> String {
         .map(|(i, build)| {
             let what = match &build.feature {
                 None => "baseline".to_owned(),
+                Some(feature) if build.dependency => {
+                    format!("without `{feature}` written on the dependency")
+                }
                 Some(feature) if build.also_removed.is_empty() => format!("without `{feature}`"),
                 Some(feature) => format!(
                     "without `{feature}` (also removes {})",
@@ -183,8 +186,13 @@ pub fn ablate_plan(plan: &Plan) -> String {
             )
         })
         .collect();
+    let copy = if plan.in_copy {
+        "Every build runs in a throw-away copy of the project, with the feature removed from the copy's Cargo.toml (yours is not touched).\n"
+    } else {
+        ""
+    };
     format!(
-        "{} builds for {}, one after the other (nothing was built):\n{}",
+        "{} builds for {}, one after the other (nothing was built):\n{copy}{}",
         plan.builds.len(),
         plan.package,
         lines.concat()
@@ -450,9 +458,15 @@ pub fn ablate(result: &Ablation) -> String {
     out.push_str(&baseline);
     out.push_str("; `removed with` lists the features that had to go as well.\n");
     out.push_str("Times are wall-clock from a single measurement: treat them as a rough guide.\n");
+    if result.rows.iter().any(|row| row.dependency.is_some()) {
+        out.push_str(DEPENDENCY_NOTE);
+    }
     out.push_str(&kept_on_section(&result.kept_on));
     out
 }
+
+/// What a `dep/feature` row is, shown whenever one is.
+const DEPENDENCY_NOTE: &str = "Rows named `dependency/feature` remove a feature written on that dependency's declaration, in a throw-away copy of the project: your Cargo.toml is not changed.\n";
 
 /// Renders the features whose removal still builds and saves something.
 #[must_use]
@@ -524,6 +538,9 @@ pub fn unused(result: &Unused) -> String {
             let columns: Vec<&str> = row.iter().map(String::as_str).collect();
             table.push_str(&line(&columns));
         }
+        if result.candidates.iter().any(|c| c.dependency.is_some()) {
+            table.push_str(DEPENDENCY_NOTE);
+        }
         table
     };
     let mut skipped = Vec::new();
@@ -569,6 +586,24 @@ fn change_line(change: &Change) -> String {
         ),
         Change::DropFromFeaturesFlag { feature } => {
             format!("  stop passing `{feature}` with --features\n")
+        }
+        Change::RemoveDependencyFeature {
+            key,
+            feature,
+            in_member,
+            in_workspace_root,
+        } => {
+            let member =
+                format!("  [dependencies] remove \"{feature}\" from the features of `{key}`\n");
+            let root = format!(
+                "  [workspace.dependencies] in the workspace root: remove \"{feature}\" from the features of `{key}` (affects every member that inherits it)\n"
+            );
+            match (in_member, in_workspace_root) {
+                (true, true) => member + &root,
+                (true, false) => member,
+                (false, true) => root,
+                (false, false) => String::new(),
+            }
         }
         Change::NoDefaultFeatures => {
             "  build with --no-default-features (dependents: `default-features = false`)\n"
@@ -1020,6 +1055,7 @@ mod tests {
             feature: feature.map(str::to_owned),
             also_removed: Vec::new(),
             command: "cargo build".to_owned(),
+            dependency: false,
         };
         let workspace = Workspace {
             members: vec![
@@ -1028,6 +1064,7 @@ mod tests {
                     status: Status::Done(Plan {
                         package: "a".to_owned(),
                         builds: vec![build(None), build(Some("x"))],
+                        in_copy: false,
                     }),
                 },
                 Member {
@@ -1039,6 +1076,7 @@ mod tests {
                     status: Status::Done(Plan {
                         package: "c".to_owned(),
                         builds: vec![build(None)],
+                        in_copy: false,
                     }),
                 },
             ],
@@ -1115,6 +1153,7 @@ mod tests {
                 Candidate {
                     feature: "tls".to_owned(),
                     also_removed: Vec::new(),
+                    dependency: None,
                     delta: Delta {
                         bytes: Some(2048),
                         seconds: 1.5,
@@ -1128,6 +1167,7 @@ mod tests {
                 Candidate {
                     feature: "std".to_owned(),
                     also_removed: vec!["default".to_owned()],
+                    dependency: None,
                     delta: Delta {
                         bytes: Some(64),
                         seconds: 0.0,

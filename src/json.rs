@@ -5,9 +5,10 @@
 
 use serde::Serialize;
 
-use crate::ablate::{Ablation, Outcome, Plan};
+use crate::ablate::{Ablation, DepOrigin, Outcome, Plan};
 use crate::breakdown::Breakdown;
 use crate::cost::Cost;
+use crate::dep_features::Place;
 use crate::detail::Detail;
 use crate::diff::{self, Diff, Kind, Verdict};
 use crate::duplicates::{self, Duplicates, Saving, Unify};
@@ -362,6 +363,9 @@ struct PlanBuild {
     feature: Option<String>,
     also_removed: Vec<String>,
     command: String,
+    /// Only present (true) when the build removes a feature written on a dependency.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    dependency: bool,
 }
 
 /// One member of a `--workspace` run: its report, or why it was left out.
@@ -439,6 +443,37 @@ pub fn suggest_workspace(workspace: &Workspace<Suggestions>) -> Result<String, s
 struct AblatePlan {
     package: String,
     builds: Vec<PlanBuild>,
+    /// Only present (true) when every build runs in a throw-away copy of the project.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    in_copy: bool,
+}
+
+/// A feature written on a dependency's declaration, and where it was found.
+#[derive(Serialize)]
+struct DependencyOrigin {
+    package: String,
+    /// What the manifest calls the dependency.
+    key: String,
+    feature: String,
+    /// `member` (its own declaration) and/or `workspace_root` (`[workspace.dependencies]`,
+    /// shared with every member that inherits it).
+    places: Vec<&'static str>,
+}
+
+fn dependency_origin(origin: &DepOrigin) -> DependencyOrigin {
+    DependencyOrigin {
+        package: origin.package.clone(),
+        key: origin.key.clone(),
+        feature: origin.feature.clone(),
+        places: origin
+            .places
+            .iter()
+            .map(|place| match place {
+                Place::Member => "member",
+                Place::WorkspaceRoot => "workspace_root",
+            })
+            .collect(),
+    }
 }
 
 fn ablate_plan_report(plan: &Plan) -> AblatePlan {
@@ -451,8 +486,10 @@ fn ablate_plan_report(plan: &Plan) -> AblatePlan {
                 feature: b.feature.clone(),
                 also_removed: b.also_removed.clone(),
                 command: b.command.clone(),
+                dependency: b.dependency,
             })
             .collect(),
+        in_copy: plan.in_copy,
     }
 }
 
@@ -503,6 +540,9 @@ struct AblateRow {
     time_saved_seconds: Option<f64>,
     removed_crates: Option<Vec<String>>,
     crate_size_saved: Option<Vec<CrateBytes>>,
+    /// Only present for a feature written on a dependency (`feature` is `dependency/feature`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dependency: Option<DependencyOrigin>,
 }
 
 #[derive(Serialize)]
@@ -531,6 +571,7 @@ fn ablate_report(result: &Ablation) -> Ablate {
                     time_saved_seconds: None,
                     removed_crates: None,
                     crate_size_saved: None,
+                    dependency: row.dependency.as_ref().map(dependency_origin),
                 };
                 match &row.outcome {
                     Outcome::Built(delta) => {
@@ -573,6 +614,9 @@ struct UnusedCandidate {
     time_saved_seconds: f64,
     removed_crates: Vec<String>,
     crate_size_saved: Vec<CrateBytes>,
+    /// Only present for a feature written on a dependency (`feature` is `dependency/feature`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dependency: Option<DependencyOrigin>,
 }
 
 #[derive(Serialize)]
@@ -616,6 +660,7 @@ fn unused_report(result: &Unused) -> UnusedReport {
                         bytes: *bytes,
                     })
                     .collect(),
+                dependency: candidate.dependency.as_ref().map(dependency_origin),
             })
             .collect(),
         skipped: Skipped {
@@ -743,14 +788,22 @@ pub fn duplicate_versions(result: &Duplicates, top: usize) -> Result<String, ser
 /// One edit. `kind` says which of the other fields are set.
 #[derive(Serialize)]
 struct SuggestedChange {
-    /// `remove_from_feature`, `drop_from_features_flag` or `no_default_features`.
+    /// `remove_from_feature`, `remove_dependency_feature`, `drop_from_features_flag` or
+    /// `no_default_features`.
     kind: &'static str,
     /// `remove_from_feature`: the `[features]` entry to edit, and what its list becomes.
     owner: Option<String>,
     entry: Option<String>,
     remaining: Option<Vec<String>>,
-    /// `drop_from_features_flag`: the feature to stop passing.
+    /// `drop_from_features_flag`: the feature to stop passing. `remove_dependency_feature`:
+    /// the feature to take out of the dependency's `features`.
     feature: Option<String>,
+    /// `remove_dependency_feature`: the dependency's key and where the feature is written
+    /// (`member` and/or `workspace_root`, which affects every member that inherits it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dependency: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    places: Option<Vec<&'static str>>,
 }
 
 #[derive(Serialize)]
@@ -789,6 +842,8 @@ fn suggested_change(change: &suggest::Change) -> SuggestedChange {
         entry: None,
         remaining: None,
         feature: None,
+        dependency: None,
+        places: None,
     };
     match change {
         suggest::Change::RemoveFromFeature {
@@ -804,6 +859,25 @@ fn suggested_change(change: &suggest::Change) -> SuggestedChange {
         suggest::Change::DropFromFeaturesFlag { feature } => SuggestedChange {
             feature: Some(feature.clone()),
             ..empty("drop_from_features_flag")
+        },
+        suggest::Change::RemoveDependencyFeature {
+            key,
+            feature,
+            in_member,
+            in_workspace_root,
+        } => SuggestedChange {
+            feature: Some(feature.clone()),
+            dependency: Some(key.clone()),
+            places: Some(
+                [
+                    (*in_member, "member"),
+                    (*in_workspace_root, "workspace_root"),
+                ]
+                .into_iter()
+                .filter_map(|(on, name)| on.then_some(name))
+                .collect(),
+            ),
+            ..empty("remove_dependency_feature")
         },
         suggest::Change::NoDefaultFeatures => empty("no_default_features"),
     }
@@ -1135,6 +1209,7 @@ mod tests {
                 Candidate {
                     feature: "tls".to_owned(),
                     also_removed: Vec::new(),
+                    dependency: None,
                     delta: Delta {
                         bytes: Some(2048),
                         seconds: 1.5,
@@ -1148,6 +1223,7 @@ mod tests {
                 Candidate {
                     feature: "std".to_owned(),
                     also_removed: vec!["default".to_owned()],
+                    dependency: None,
                     delta: Delta {
                         bytes: Some(64),
                         seconds: 0.0,
@@ -1597,5 +1673,44 @@ mod tests {
             .map(|c| c["kind"].as_str().unwrap())
             .collect();
         assert_eq!(kinds, ["drop_from_features_flag", "no_default_features"]);
+    }
+
+    #[test]
+    fn an_ablate_row_names_the_dependency_only_when_it_is_one() {
+        use crate::ablate::{DepOrigin, Row};
+        let outcome = || Outcome::Failed("error".to_owned());
+        let result = Ablation {
+            package: "app v0.1.0".to_owned(),
+            baseline_bytes: None,
+            rows: vec![
+                Row {
+                    feature: "own".to_owned(),
+                    also_removed: Vec::new(),
+                    outcome: outcome(),
+                    dependency: None,
+                },
+                Row {
+                    feature: "ext/heavy".to_owned(),
+                    also_removed: Vec::new(),
+                    outcome: outcome(),
+                    dependency: Some(DepOrigin {
+                        package: "ext".to_owned(),
+                        key: "ext".to_owned(),
+                        feature: "heavy".to_owned(),
+                        places: vec![Place::Member, Place::WorkspaceRoot],
+                    }),
+                },
+            ],
+            kept_on: Vec::new(),
+        };
+
+        let value = parsed(&ablate(&result).unwrap());
+
+        assert_eq!(value["rows"][0].get("dependency"), None);
+        assert_eq!(
+            value["rows"][1]["dependency"],
+            json!({"package": "ext", "key": "ext", "feature": "heavy",
+                   "places": ["member", "workspace_root"]})
+        );
     }
 }
