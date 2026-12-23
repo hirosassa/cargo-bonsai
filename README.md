@@ -9,6 +9,7 @@ cargo bonsai time                         which crates take the longest to compi
 cargo bonsai report                       what does each direct dependency cost?
 cargo bonsai why <symbol>                 what keeps this symbol in the binary?
 cargo bonsai ablate -p <crate>            what does each feature of a crate cost?
+cargo bonsai unused -p <crate>            which features can probably go?
 ```
 
 Rust has no tree shaking of the kind JavaScript bundlers do: a dependency you merely
@@ -160,6 +161,29 @@ crate. Needs a single `-p`; sizes need a binary target (`--bin` to choose one).
 Out of scope for now: switching features of dependencies that are written into the
 dependency declaration itself (that would mean rewriting `Cargo.toml`), several packages
 at once, and workspace-wide feature unification.
+
+## `unused`: which features can probably go?
+
+```
+$ cargo bonsai unused -p mycrate --release
+2 removal candidates in mycrate v0.1.0:
+feature  removed with  size saved  time saved  crates gone
+tls      -               412.3 KiB      14.20s            9
+json     -                88.0 KiB       2.10s            2
+Not listed: 1 needed (the package does not build without them); 3 with no effect on size or crates.
+```
+
+`unused` runs `ablate` and keeps the features whose removal still builds and either shrinks
+the binary or drops a crate from the build. It takes the same options as `ablate`
+(`-p`, `--features`, `--release`, `--feature`, `--bin`) except `--plan`; use `ablate --plan`
+to see the builds. A feature the package does not build without is counted, not listed, and
+so is one that changes nothing. Time is shown but never decides: it is one wall-clock
+measurement.
+
+A build that still passes does not prove a feature is unused: `cfg(feature)` can change
+behaviour and tests can fail, so treat the list as candidates and run your tests without
+each one. `--json` adds `candidates`, `skipped` and a `note` with this caveat. The same
+limits as `ablate` apply: features written into a dependency declaration are not switched.
 
 ## `diff`: did this change make the build bigger or slower?
 

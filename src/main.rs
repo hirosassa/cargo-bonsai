@@ -19,6 +19,7 @@ use cargo_bonsai::symbols;
 use cargo_bonsai::text;
 use cargo_bonsai::timings;
 use cargo_bonsai::tree;
+use cargo_bonsai::unused;
 use cargo_bonsai::why_live;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -88,6 +89,12 @@ enum Command {
         #[command(flatten)]
         options: AblateOptions,
     },
+    /// List features that can be removed: they still build without and save size or crates
+    #[command(mut_arg("plan", |arg| arg.hide(true)))]
+    Unused {
+        #[command(flatten)]
+        options: AblateOptions,
+    },
     /// Compare two `report --json` outputs and show what grew or shrank
     Diff {
         /// `report --json` output of the baseline (e.g. from main)
@@ -142,6 +149,7 @@ enum Outcome {
     Why(Vec<why_live::Chain>),
     Ablate(ablate::Ablation),
     AblatePlan(ablate::Plan),
+    Unused(unused::Unused),
     Diff(diff::Diff, Option<diff::Verdict>, usize),
 }
 
@@ -187,60 +195,20 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             depth,
             duplicates,
             options,
-        } => {
-            // Cheap checks first: a workspace without `-p` should fail before a full build.
-            let graph = dep_graph::parse(&cargo_tree::run_forward(&options.build, false)?)?;
-            breakdown::single_root(&graph)?;
-            let lib_names = cargo_metadata::lib_names(&options.build)?;
-            let by_file = matches!(by, SizeBy::File);
-            let roots = if by_file {
-                source_roots(&options.build)?
-            } else {
-                Vec::new()
-            };
-            let built = if by_file {
-                cargo_build::run_for_report_with_lines(&options, bin.as_deref())?
-            } else {
-                cargo_build::run_for_report(&options, bin.as_deref())?
-            };
-            let timings = timings::parse(&built.timings_html)?;
-            let sizes = built
-                .binary
-                .as_deref()
-                .map(symbols::sizes_by_crate)
-                .transpose()?;
-            let module_depth =
-                matches!(by, SizeBy::Module).then(|| usize::from(depth.unwrap_or(2)));
-            let detail = match built.binary.as_deref() {
-                Some(binary) => {
-                    let mut detail = Detail::of(binary, module_depth, duplicates)?;
-                    if by_file {
-                        detail.files = Some(lines::sizes_by_file(
-                            binary,
-                            built.debug.as_deref(),
-                            &roots,
-                            depth.map(usize::from),
-                        )?);
-                    }
-                    detail
-                }
-                None if module_depth.is_some() || by_file || duplicates => {
-                    return Err("`--by module`, `--by file` and `--duplicates` need a binary to size, but this package builds none".into());
-                }
-                None => Detail::default(),
-            };
-            Ok(Outcome::Report(
-                breakdown_with_lib_names(&graph, &timings, sizes.as_ref(), &lib_names)?,
-                detail,
-                top,
-            ))
-        }
+        } => run_report(top, bin.as_deref(), by, depth, duplicates, &options),
         Command::Ablate { options } if options.plan => {
             Ok(Outcome::AblatePlan(ablate::plan(&options)?))
         }
         Command::Ablate { options } => Ok(Outcome::Ablate(ablate::run(&options, &mut |step| {
             eprintln!("building {step}...");
         })?)),
+        Command::Unused { options } if options.plan => Err(
+            "`unused` has no --plan; use `ablate --plan` to list the builds it would run".into(),
+        ),
+        Command::Unused { options } => {
+            let ablation = ablate::run(&options, &mut |step| eprintln!("building {step}..."))?;
+            Ok(Outcome::Unused(unused::find(ablation)))
+        }
         Command::Diff {
             base,
             head,
@@ -263,6 +231,61 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             Ok(Outcome::Why(why_live::parse(&report)?))
         }
     }
+}
+
+fn run_report(
+    top: usize,
+    bin: Option<&str>,
+    by: SizeBy,
+    depth: Option<u8>,
+    duplicates: bool,
+    options: &TimeOptions,
+) -> Result<Outcome, Box<dyn Error>> {
+    // Cheap checks first: a workspace without `-p` should fail before a full build.
+    let graph = dep_graph::parse(&cargo_tree::run_forward(&options.build, false)?)?;
+    breakdown::single_root(&graph)?;
+    let lib_names = cargo_metadata::lib_names(&options.build)?;
+    let by_file = matches!(by, SizeBy::File);
+    let roots = if by_file {
+        source_roots(&options.build)?
+    } else {
+        Vec::new()
+    };
+    let built = if by_file {
+        cargo_build::run_for_report_with_lines(options, bin)?
+    } else {
+        cargo_build::run_for_report(options, bin)?
+    };
+    let timings = timings::parse(&built.timings_html)?;
+    let sizes = built
+        .binary
+        .as_deref()
+        .map(symbols::sizes_by_crate)
+        .transpose()?;
+    let module_depth = matches!(by, SizeBy::Module).then(|| usize::from(depth.unwrap_or(2)));
+    let detail = match built.binary.as_deref() {
+        Some(binary) => {
+            let mut detail = Detail::of(binary, module_depth, duplicates)?;
+            if by_file {
+                detail.files = Some(lines::sizes_by_file(
+                    binary,
+                    built.debug.as_deref(),
+                    &roots,
+                    depth.map(usize::from),
+                )?);
+            }
+            detail
+        }
+        None if module_depth.is_some() || by_file || duplicates => {
+            return Err("`--by module`, `--by file` and `--duplicates` need a binary to size, but this package builds none".into());
+        }
+        None => Detail::default(),
+    };
+    Ok(Outcome::Report(
+        breakdown_with_lib_names(&graph, &timings, sizes.as_ref(), &lib_names)?,
+        detail,
+        top,
+    ))
 }
 
 fn run_diff(
@@ -308,6 +331,8 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
         (Outcome::Ablate(result), true) => json::ablate(result),
         (Outcome::AblatePlan(plan), false) => Ok(text::ablate_plan(plan)),
         (Outcome::AblatePlan(plan), true) => json::ablate_plan(plan),
+        (Outcome::Unused(result), false) => Ok(text::unused(result)),
+        (Outcome::Unused(result), true) => json::unused(result),
         (Outcome::Diff(result, verdict, top), false) => {
             Ok(text::diff(result, verdict.as_ref(), *top))
         }

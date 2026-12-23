@@ -9,6 +9,7 @@ use crate::lines::FileSizes;
 use crate::symbols;
 use crate::timings::{Timings, Unit};
 use crate::tree::Chain;
+use crate::unused::{self, Unused};
 use crate::why_live;
 
 /// Renders a chain: the queried feature first, then each enabler down to the root cause.
@@ -266,6 +267,103 @@ pub fn ablate(result: &Ablation) -> String {
     out.push_str(&baseline);
     out.push_str("; `removed with` lists the features that had to go as well.\n");
     out.push_str("Times are wall-clock from a single measurement: treat them as a rough guide.\n");
+    out
+}
+
+/// Renders the features whose removal still builds and saves something.
+#[must_use]
+pub fn unused(result: &Unused) -> String {
+    let mut out = if result.candidates.is_empty() {
+        format!("No removal candidates in {}.\n", result.package)
+    } else {
+        let header = [
+            "feature",
+            "removed with",
+            "size saved",
+            "time saved",
+            "crates gone",
+        ];
+        let cells: Vec<[String; 5]> = result
+            .candidates
+            .iter()
+            .map(|candidate| {
+                let removed_with = if candidate.also_removed.is_empty() {
+                    "-".to_owned()
+                } else {
+                    candidate.also_removed.join(", ")
+                };
+                [
+                    candidate.feature.clone(),
+                    removed_with,
+                    candidate
+                        .delta
+                        .bytes
+                        .map_or_else(|| "-".to_owned(), signed_bytes),
+                    format!("{}s", signed_seconds(candidate.delta.seconds)),
+                    candidate.delta.removed_crates.len().to_string(),
+                ]
+            })
+            .collect();
+        let widths: Vec<usize> = (0..header.len())
+            .map(|column| {
+                cells
+                    .iter()
+                    .filter_map(|row| row.get(column))
+                    .map(|cell| cell.chars().count())
+                    .chain(header.get(column).map(|h| h.chars().count()))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+        let line = |columns: &[&str]| {
+            let padded: Vec<String> = columns
+                .iter()
+                .zip(&widths)
+                .enumerate()
+                .map(|(i, (cell, w))| {
+                    if i < 2 {
+                        format!("{cell:<w$}")
+                    } else {
+                        format!("{cell:>w$}")
+                    }
+                })
+                .collect();
+            format!("{}\n", padded.join("  ").trim_end())
+        };
+        let mut table = format!(
+            "{} removal candidates in {}:\n",
+            result.candidates.len(),
+            result.package
+        );
+        table.push_str(&line(&header));
+        for row in &cells {
+            let columns: Vec<&str> = row.iter().map(String::as_str).collect();
+            table.push_str(&line(&columns));
+        }
+        table
+    };
+    let mut skipped = Vec::new();
+    if result.required > 0 {
+        skipped.push(format!(
+            "{} needed (the package does not build without them)",
+            result.required
+        ));
+    }
+    if result.no_effect > 0 {
+        skipped.push(format!(
+            "{} with no effect on size or crates",
+            result.no_effect
+        ));
+    }
+    if !skipped.is_empty() {
+        out.push_str("Not listed: ");
+        out.push_str(&skipped.join("; "));
+        out.push_str(".\n");
+    }
+    for note in unused::NOTES {
+        out.push_str(note);
+        out.push('\n');
+    }
     out
 }
 
@@ -581,6 +679,42 @@ pub fn diff(diff: &Diff, verdict: Option<&Verdict>, top: usize) -> String {
 mod tests {
     use super::*;
     use crate::test_support::timings_of;
+
+    fn sample_unused() -> crate::unused::Unused {
+        use crate::ablate::Delta;
+        use crate::unused::{Candidate, Unused};
+        Unused {
+            package: "app v0.1.0".to_owned(),
+            baseline_bytes: Some(4096),
+            candidates: vec![
+                Candidate {
+                    feature: "tls".to_owned(),
+                    also_removed: Vec::new(),
+                    delta: Delta {
+                        bytes: Some(2048),
+                        seconds: 1.5,
+                        removed_crates: vec![
+                            "rustls v0.23.0".to_owned(),
+                            "ring v0.17.0".to_owned(),
+                        ],
+                        crate_bytes: vec![("rustls".to_owned(), 1536), ("app".to_owned(), 512)],
+                    },
+                },
+                Candidate {
+                    feature: "std".to_owned(),
+                    also_removed: vec!["default".to_owned()],
+                    delta: Delta {
+                        bytes: Some(64),
+                        seconds: 0.0,
+                        removed_crates: Vec::new(),
+                        crate_bytes: Vec::new(),
+                    },
+                },
+            ],
+            required: 2,
+            no_effect: 1,
+        }
+    }
 
     #[test]
     fn lists_the_slowest_first_with_features_and_critical_path_marks() {
@@ -961,5 +1095,38 @@ Times are wall-clock sums that overlap in parallel builds: a rough guide, not a 
 
         assert!(text.contains("(1 more changed dependencies)"), "{text}");
         assert!(!text.contains("gate"), "{text}");
+    }
+
+    #[test]
+    fn unused_lists_candidates_what_was_skipped_and_the_caveats() {
+        let text = unused(&sample_unused());
+
+        let expected = "\
+2 removal candidates in app v0.1.0:
+feature  removed with  size saved  time saved  crates gone
+tls      -                2.0 KiB       1.50s            2
+std      default             64 B       0.00s            0
+Not listed: 2 needed (the package does not build without them); 1 with no effect on size or crates.
+A build that still passes does not prove a feature is unused: `cfg(feature)` can change behaviour and tests can fail, so treat these as candidates.
+Times are wall-clock from a single measurement: treat them as a rough guide.
+";
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn unused_without_candidates_still_carries_the_caveats() {
+        let mut result = sample_unused();
+        result.candidates.clear();
+        result.required = 0;
+        result.no_effect = 0;
+
+        let text = unused(&result);
+
+        assert!(
+            text.starts_with("No removal candidates in app v0.1.0.\n"),
+            "{text}"
+        );
+        assert!(!text.contains("Not listed"), "{text}");
+        assert!(text.contains("treat these as candidates"), "{text}");
     }
 }
