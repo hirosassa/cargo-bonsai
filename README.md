@@ -235,6 +235,23 @@ the plan of the builds `ablate` would run. `--workspace` cannot be combined with
 member, whose `skipped` holds the reason. Each member is measured on its own, so a feature
 that is a candidate in one member says nothing about the same-named feature in another.
 
+### Features another member keeps on
+
+`ablate`, `unused` and `suggest` build one package (`-p`, or each member in turn), and a
+build of one package never sees the other members. The numbers are therefore for that
+package alone: if another member also switches a feature on, a build of the whole workspace
+keeps it, and the saving shown for it will not appear there. This is why a feature can show
+"no effect" or a saving that a workspace build does not give.
+
+To say so, each command also asks `cargo tree --workspace` (cargo's own resolution, nothing
+re-derived) who enables each feature, and lists the features another member also switches on,
+with what does it: `consumer feature "fast"`, or just `consumer` when it declares the
+feature on its dependency. The measured numbers are not changed. In `unused` only features
+that built without are listed; `suggest` lists its candidates, and still proposes the edit
+for this package, which is not enough on its own. `--json` adds `kept_on: [{"feature",
+"by"}]` to all three; it works with `-p` and with `--workspace` (per member). This costs one
+extra `cargo tree` per package.
+
 ## `diff`: did this change make the build bigger or slower?
 
 Save `report --json` on the base branch and on your branch, then compare the two files.

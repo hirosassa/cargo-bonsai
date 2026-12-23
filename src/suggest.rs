@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use crate::ablate::Delta;
 use crate::cargo_metadata::FeatureMap;
 use crate::tree::{Enablers, NodeKind};
+use crate::unification::KeptOn;
 use crate::unused::Unused;
 
 /// Caveats for every list of suggestions, in text and JSON alike.
@@ -46,6 +47,8 @@ pub struct Suggestions {
     pub baseline_bytes: Option<u64>,
     /// Largest size saving first, as in `unused`.
     pub proposals: Vec<Proposal>,
+    /// Candidates that another package of the workspace also switches on, with what does.
+    pub kept_on: Vec<KeptOn>,
     /// Candidates that another package switches on (feature unification); this package's
     /// manifest cannot turn them off.
     pub other_package: usize,
@@ -129,6 +132,12 @@ pub fn suggest(
     features: &FeatureMap,
 ) -> Suggestions {
     let krate = crate_name(&unused.package).to_owned();
+    let kept_on = unused
+        .kept_on
+        .iter()
+        .filter(|k| unused.candidates.iter().any(|c| c.feature == k.feature))
+        .cloned()
+        .collect();
     let mut proposals = Vec::new();
     let mut other_package: usize = 0;
     let mut untraced: usize = 0;
@@ -151,6 +160,7 @@ pub fn suggest(
         package: unused.package,
         baseline_bytes: unused.baseline_bytes,
         proposals,
+        kept_on,
         other_package,
         untraced,
         required: unused.required,
@@ -185,6 +195,7 @@ mod tests {
             candidates,
             required: 3,
             no_effect: 4,
+            kept_on: Vec::new(),
         }
     }
 

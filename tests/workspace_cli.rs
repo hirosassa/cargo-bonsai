@@ -155,3 +155,104 @@ fn workspace_cannot_be_combined_with_a_package_choice() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// `consumer` lists `app/extra` in its own feature `fast`, which is on by default, so a build
+/// of the whole workspace keeps `app`'s `extra` (and with it `dep`) even after `app` drops it.
+fn unifying_workspace(root: &Path) {
+    workspace(root);
+    write(
+        &root.join("consumer/Cargo.toml"),
+        &manifest(
+            "consumer",
+            "0.1.0",
+            "\n[features]\ndefault = [\"fast\"]\nfast = [\"app/extra\"]\n\n[dependencies]\napp = { path = \"../app\", default-features = false }\n",
+        ),
+    );
+    write(&root.join("consumer/src/main.rs"), "fn main() {}\n");
+    write(
+        &root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"other\", \"bare\", \"dep\", \"consumer\"]\n",
+    );
+    // `app` needs a library target for `consumer` to depend on.
+    write(&root.join("app/src/lib.rs"), "\n");
+}
+
+#[test]
+fn suggest_says_which_other_member_keeps_a_feature_on() {
+    let dir = tempfile::tempdir().unwrap();
+    unifying_workspace(dir.path());
+
+    let out = run(dir.path(), &["suggest", "-p", "app", "--json"]);
+
+    let value: Value = serde_json::from_str(&success_stdout(&out)).unwrap();
+    let kept = value["kept_on"].as_array().unwrap();
+    let extra = kept.iter().find(|k| k["feature"] == "extra").unwrap();
+    assert_eq!(
+        extra["by"],
+        serde_json::json!(["consumer feature \"fast\""])
+    );
+    // The edit for `app` itself is still proposed.
+    let proposals = value["proposals"].as_array().unwrap();
+    assert!(proposals.iter().any(|p| p["feature"] == "extra"));
+}
+
+#[test]
+fn suggest_reports_nothing_kept_on_when_no_other_member_enables_the_feature() {
+    let dir = tempfile::tempdir().unwrap();
+    workspace(dir.path());
+
+    let out = run(dir.path(), &["suggest", "-p", "app", "--json"]);
+
+    let value: Value = serde_json::from_str(&success_stdout(&out)).unwrap();
+    assert_eq!(value["kept_on"], serde_json::json!([]));
+}
+
+#[test]
+fn ablate_and_unused_say_that_a_feature_is_kept_on_by_another_member() {
+    let dir = tempfile::tempdir().unwrap();
+    unifying_workspace(dir.path());
+
+    for command in ["ablate", "unused"] {
+        let out = run(dir.path(), &[command, "-p", "app", "--json"]);
+
+        let value: Value = serde_json::from_str(&success_stdout(&out)).unwrap();
+        let kept = value["kept_on"].as_array().unwrap();
+        let extra = kept.iter().find(|k| k["feature"] == "extra").unwrap();
+        assert_eq!(
+            extra["by"],
+            serde_json::json!(["consumer feature \"fast\""]),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn workspace_runs_report_kept_on_per_member() {
+    let dir = tempfile::tempdir().unwrap();
+    unifying_workspace(dir.path());
+
+    let out = run(dir.path(), &["unused", "--workspace", "--json"]);
+
+    let value: Value = serde_json::from_str(&success_stdout(&out)).unwrap();
+    let app = &member(&value, "app")["result"];
+    assert!(
+        app["kept_on"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["feature"] == "extra")
+    );
+    let other = &member(&value, "other")["result"];
+    assert_eq!(other["kept_on"], serde_json::json!([]));
+}
+
+#[test]
+fn nothing_is_kept_on_in_a_workspace_where_no_member_unifies() {
+    let dir = tempfile::tempdir().unwrap();
+    workspace(dir.path());
+
+    let out = run(dir.path(), &["ablate", "-p", "app", "--json"]);
+
+    let value: Value = serde_json::from_str(&success_stdout(&out)).unwrap();
+    assert_eq!(value["kept_on"], serde_json::json!([]));
+}

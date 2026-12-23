@@ -4,7 +4,10 @@
 //! proof that a feature is unused (`cfg(feature)` can change behaviour, tests can fail), so
 //! the result is a list of candidates.
 
+use std::collections::BTreeSet;
+
 use crate::ablate::{Ablation, Delta, Outcome};
+use crate::unification::KeptOn;
 
 /// Caveats that belong with every list of candidates, in text and JSON alike.
 pub const NOTES: [&str; 2] = [
@@ -30,6 +33,9 @@ pub struct Unused {
     pub required: usize,
     /// Features whose removal builds but changes neither the binary size nor the crates.
     pub no_effect: usize,
+    /// Of the features that built without, those another workspace member also switches on:
+    /// the numbers are for this package alone.
+    pub kept_on: Vec<KeptOn>,
 }
 
 fn saves_something(delta: &Delta) -> bool {
@@ -44,6 +50,18 @@ pub fn find(ablation: Ablation) -> Unused {
     let mut candidates = Vec::new();
     let mut required: usize = 0;
     let mut no_effect: usize = 0;
+    let built: BTreeSet<&str> = ablation
+        .rows
+        .iter()
+        .filter(|row| matches!(row.outcome, Outcome::Built(_)))
+        .map(|row| row.feature.as_str())
+        .collect();
+    let kept_on = ablation
+        .kept_on
+        .iter()
+        .filter(|k| built.contains(k.feature.as_str()))
+        .cloned()
+        .collect();
     for row in ablation.rows {
         match row.outcome {
             Outcome::Failed(_) => required = required.saturating_add(1),
@@ -67,6 +85,7 @@ pub fn find(ablation: Ablation) -> Unused {
         candidates,
         required,
         no_effect,
+        kept_on,
     }
 }
 
@@ -101,6 +120,7 @@ mod tests {
             package: "app v0.1.0".to_owned(),
             baseline_bytes: Some(1000),
             rows,
+            kept_on: Vec::new(),
         }
     }
 
@@ -110,6 +130,24 @@ mod tests {
             .iter()
             .map(|c| c.feature.as_str())
             .collect()
+    }
+
+    #[test]
+    fn kept_on_is_carried_over_for_features_that_built_but_not_for_failed_ones() {
+        let kept = |feature: &str| KeptOn {
+            feature: feature.to_owned(),
+            by: vec!["other feature \"x\"".to_owned()],
+        };
+        let mut input = ablation(vec![
+            built("saves", Some(10), 0.0, &[]),
+            built("nothing", Some(0), 0.0, &[]),
+            failed("needed"),
+        ]);
+        input.kept_on = vec![kept("saves"), kept("nothing"), kept("needed")];
+
+        let unused = find(input);
+
+        assert_eq!(unused.kept_on, vec![kept("saves"), kept("nothing")]);
     }
 
     #[test]
