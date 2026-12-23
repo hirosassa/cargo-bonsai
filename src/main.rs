@@ -15,6 +15,7 @@ use cargo_bonsai::detail::Detail;
 use cargo_bonsai::diff::{self, Gate};
 use cargo_bonsai::duplicates;
 use cargo_bonsai::json;
+use cargo_bonsai::kinds;
 use cargo_bonsai::lines;
 use cargo_bonsai::suggest;
 use cargo_bonsai::symbols;
@@ -60,8 +61,11 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         top: usize,
         /// Also split each crate's time into compiler phases (frontend, codegen, ...)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "by")]
         sections: bool,
+        /// Group the time by what each unit is (build script / proc-macro / compile)
+        #[arg(long, value_enum)]
+        by: Option<TimeBy>,
         #[command(flatten)]
         options: TimeOptions,
     },
@@ -165,6 +169,14 @@ struct VersionsArgs {
     build: BuildSelection,
 }
 
+/// How `time` groups the units.
+#[derive(Clone, Copy, ValueEnum)]
+enum TimeBy {
+    /// Normal compiles, build scripts (compiled and run) and proc-macros, with their share of
+    /// the critical path
+    Kind,
+}
+
 /// What `report` sizes the binary by.
 #[derive(Clone, Copy, ValueEnum)]
 enum SizeBy {
@@ -180,6 +192,7 @@ enum SizeBy {
 enum Outcome {
     Features(tree::Chain),
     Time(timings::Timings, usize, bool),
+    TimeByKind(timings::Timings, kinds::ProcMacroFlags, usize),
     Report(breakdown::Breakdown, Detail, usize),
     ReportWorkspace(Workspace<(breakdown::Breakdown, Detail)>, usize),
     Why(Vec<why_live::Chain>),
@@ -211,6 +224,23 @@ fn non_negative_seconds(text: &str) -> Result<f64, String> {
     }
 }
 
+fn run_time(
+    top: usize,
+    sections: bool,
+    by: Option<TimeBy>,
+    options: &TimeOptions,
+) -> Result<Outcome, Box<dyn Error>> {
+    // Cheap and able to fail on a bad `--manifest-path`: do it before the build.
+    let flags = by
+        .map(|TimeBy::Kind| cargo_metadata::proc_macros(&options.build))
+        .transpose()?;
+    let timings = timings::parse(&cargo_build::run(options)?)?;
+    Ok(match flags {
+        Some(flags) => Outcome::TimeByKind(timings, flags, top),
+        None => Outcome::Time(timings, top, sections),
+    })
+}
+
 fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
     match cmd {
         Command::Features {
@@ -225,11 +255,9 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
         Command::Time {
             top,
             sections,
+            by,
             options,
-        } => {
-            let html = cargo_build::run(&options)?;
-            Ok(Outcome::Time(timings::parse(&html)?, top, sections))
-        }
+        } => run_time(top, sections, by, &options),
         Command::Report {
             top,
             bin,
@@ -548,6 +576,12 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
         (Outcome::Time(timings, top, true), false) => Ok(text::time_with_sections(timings, *top)),
         (Outcome::Time(timings, top, false), true) => json::time(timings, *top),
         (Outcome::Time(timings, top, true), true) => json::time_with_sections(timings, *top),
+        (Outcome::TimeByKind(timings, flags, top), false) => {
+            Ok(text::time_by_kind(&kinds::by_kind(timings, flags, *top)))
+        }
+        (Outcome::TimeByKind(timings, flags, top), true) => {
+            json::time_by_kind(&kinds::by_kind(timings, flags, *top))
+        }
         (Outcome::Report(result, detail, top), false) => {
             Ok(text::report_with(result, *top, detail))
         }
