@@ -276,8 +276,25 @@ pub fn report_with(
     top: usize,
     detail: &Detail,
 ) -> Result<String, serde_json::Error> {
+    to_string(&report_of(breakdown, top, detail))
+}
+
+/// `report --workspace`: the report of each member, in the schema `report` has for one package.
+///
+/// # Errors
+/// Fails only if serialisation does.
+pub fn report_workspace(
+    workspace: &Workspace<(Breakdown, Detail)>,
+    top: usize,
+) -> Result<String, serde_json::Error> {
+    to_string(&workspace_report(workspace, |(breakdown, detail)| {
+        report_of(breakdown, top, detail)
+    }))
+}
+
+fn report_of(breakdown: &Breakdown, top: usize, detail: &Detail) -> Report {
     let sized = breakdown.sized;
-    to_string(&Report {
+    Report {
         package: breakdown.root.to_string(),
         own: Amount::of(breakdown.root_cost, sized),
         sized,
@@ -336,7 +353,7 @@ pub fn report_with(
                 })
                 .collect()
         }),
-    })
+    }
 }
 
 #[derive(Serialize)]
@@ -1290,6 +1307,34 @@ mod tests {
 
         assert_eq!(value["chain"], json!([]));
         assert_eq!(value["other_paths"], 0);
+    }
+
+    #[test]
+    fn a_workspace_report_wraps_the_unchanged_single_package_report() {
+        use crate::workspace::Member;
+        let graph = parse("0app v1.0.0\n1dep v2.0.0\n").unwrap();
+        let result = breakdown(&graph, &two_units(), Some(&BTreeMap::new())).unwrap();
+        let single = parsed(&report(&result, 5).unwrap());
+        let workspace = Workspace {
+            members: vec![
+                Member {
+                    package: "app".to_owned(),
+                    status: Status::Done((result, Detail::default())),
+                },
+                Member {
+                    package: "lib".to_owned(),
+                    status: Status::Skipped("builds no binary".to_owned()),
+                },
+            ],
+        };
+
+        let value = parsed(&report_workspace(&workspace, 5).unwrap());
+
+        assert_eq!(value["members"][0]["package"], "app");
+        assert_eq!(value["members"][0]["result"], single);
+        assert_eq!(value["members"][0]["skipped"], Value::Null);
+        assert_eq!(value["members"][1]["result"], Value::Null);
+        assert_eq!(value["members"][1]["skipped"], "builds no binary");
     }
 
     #[test]

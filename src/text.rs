@@ -239,6 +239,14 @@ pub fn unused_workspace(workspace: &Workspace<Unused>) -> String {
     per_member(workspace, unused)
 }
 
+/// Renders `report` for every member of the workspace.
+#[must_use]
+pub fn report_workspace(workspace: &Workspace<(Breakdown, Detail)>, top: usize) -> String {
+    per_member(workspace, |(breakdown, detail)| {
+        report_with(breakdown, top, detail)
+    })
+}
+
 /// Renders `suggest` for every member of the workspace.
 #[must_use]
 pub fn suggest_workspace(workspace: &Workspace<Suggestions>) -> String {
@@ -1446,6 +1454,33 @@ mod tests {
             r#"{"i":0,"name":"app","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":1.0,"sections":null}"#,
         );
         breakdown(&graph, &timings, Some(&BTreeMap::new())).unwrap()
+    }
+
+    #[test]
+    fn a_workspace_report_puts_each_members_unchanged_report_under_its_heading() {
+        use crate::workspace::Member;
+        let workspace = Workspace {
+            members: vec![
+                Member {
+                    package: "app".to_owned(),
+                    status: Status::Done((app_report(), Detail::default())),
+                },
+                Member {
+                    package: "lib".to_owned(),
+                    status: Status::Skipped("builds no binary".to_owned()),
+                },
+            ],
+        };
+
+        let out = report_workspace(&workspace, 5);
+
+        assert_eq!(
+            out,
+            format!(
+                "== app ==\n{}\n== lib ==\nskipped: builds no binary\n",
+                report(&app_report(), 5)
+            )
+        );
     }
 
     #[test]
