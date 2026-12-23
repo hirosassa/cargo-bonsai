@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::cargo_args::{BuildSelection, CargoError, clean_build};
 use crate::cargo_messages;
 
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Clone, clap::Args)]
 pub struct TimeOptions {
     #[command(flatten)]
     pub build: BuildSelection,

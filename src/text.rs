@@ -12,6 +12,7 @@ use crate::timings::{Timings, Unit};
 use crate::tree::Chain;
 use crate::unused::{self, Unused};
 use crate::why_live;
+use crate::workspace::{Status, Workspace};
 
 /// Renders a chain: the queried feature first, then each enabler down to the root cause.
 #[must_use]
@@ -186,6 +187,60 @@ pub fn ablate_plan(plan: &Plan) -> String {
         plan.package,
         lines.concat()
     )
+}
+
+/// Each member under its own heading; members that were left out say why.
+fn per_member<T>(workspace: &Workspace<T>, render: impl Fn(&T) -> String) -> String {
+    workspace
+        .members
+        .iter()
+        .map(|member| {
+            let body = match &member.status {
+                Status::Done(value) => render(value),
+                Status::Skipped(reason) => format!("skipped: {reason}\n"),
+            };
+            format!("== {} ==\n{body}", member.package)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Renders the builds `ablate --plan --workspace` would run, member by member.
+#[must_use]
+pub fn ablate_plan_workspace(workspace: &Workspace<Plan>) -> String {
+    let (builds, members) =
+        workspace
+            .members
+            .iter()
+            .fold((0_usize, 0_usize), |(builds, members), m| match &m.status {
+                Status::Done(plan) => (
+                    builds.saturating_add(plan.builds.len()),
+                    members.saturating_add(1),
+                ),
+                Status::Skipped(_) => (builds, members),
+            });
+    format!(
+        "{}\n{builds} builds across {members} members (nothing was built).\n",
+        per_member(workspace, ablate_plan)
+    )
+}
+
+/// Renders `ablate` for every member of the workspace.
+#[must_use]
+pub fn ablate_workspace(workspace: &Workspace<Ablation>) -> String {
+    per_member(workspace, ablate)
+}
+
+/// Renders `unused` for every member of the workspace.
+#[must_use]
+pub fn unused_workspace(workspace: &Workspace<Unused>) -> String {
+    per_member(workspace, unused)
+}
+
+/// Renders `suggest` for every member of the workspace.
+#[must_use]
+pub fn suggest_workspace(workspace: &Workspace<Suggestions>) -> String {
+    per_member(workspace, suggest)
 }
 
 /// Renders what each feature costs, the one that saves the most size first.
@@ -798,6 +853,72 @@ mod tests {
             required: 0,
             no_effect: 0,
         }
+    }
+
+    #[test]
+    fn a_workspace_listing_groups_members_under_headings_and_says_why_one_was_skipped() {
+        use crate::workspace::Member;
+        let workspace = Workspace {
+            members: vec![
+                Member {
+                    package: "app".to_owned(),
+                    status: Status::Done(sample_unused()),
+                },
+                Member {
+                    package: "empty".to_owned(),
+                    status: Status::Skipped("no enabled feature to remove".to_owned()),
+                },
+            ],
+        };
+
+        let out = unused_workspace(&workspace);
+
+        assert!(out.starts_with("== app ==\n"), "{out}");
+        assert!(out.contains(&unused(&sample_unused())));
+        assert!(
+            out.ends_with("== empty ==\nskipped: no enabled feature to remove\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_workspace_plan_totals_the_builds_of_the_members_that_run() {
+        use crate::ablate::PlannedBuild;
+        use crate::workspace::Member;
+        let build = |feature: Option<&str>| PlannedBuild {
+            feature: feature.map(str::to_owned),
+            also_removed: Vec::new(),
+            command: "cargo build".to_owned(),
+        };
+        let workspace = Workspace {
+            members: vec![
+                Member {
+                    package: "a".to_owned(),
+                    status: Status::Done(Plan {
+                        package: "a".to_owned(),
+                        builds: vec![build(None), build(Some("x"))],
+                    }),
+                },
+                Member {
+                    package: "b".to_owned(),
+                    status: Status::Skipped("none".to_owned()),
+                },
+                Member {
+                    package: "c".to_owned(),
+                    status: Status::Done(Plan {
+                        package: "c".to_owned(),
+                        builds: vec![build(None)],
+                    }),
+                },
+            ],
+        };
+
+        let out = ablate_plan_workspace(&workspace);
+
+        assert!(
+            out.ends_with("3 builds across 2 members (nothing was built).\n"),
+            "{out}"
+        );
     }
 
     fn sample_unused() -> crate::unused::Unused {

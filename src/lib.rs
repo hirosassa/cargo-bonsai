@@ -20,6 +20,7 @@ pub mod tree;
 mod tree_lines;
 pub mod unused;
 pub mod why_live;
+pub mod workspace;
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test code")]

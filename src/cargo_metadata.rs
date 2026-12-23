@@ -78,6 +78,23 @@ pub fn parse(json: &str, package: Option<&str>) -> Result<OwnFeatures, Error> {
     })
 }
 
+/// The names of every package in `cargo metadata --no-deps` output, i.e. the workspace members.
+///
+/// # Errors
+/// Fails when the output is unreadable.
+pub fn parse_members(json: &str) -> Result<Vec<String>, Error> {
+    let metadata: Metadata = serde_json::from_str(json)?;
+    Ok(metadata.packages.into_iter().map(|p| p.name).collect())
+}
+
+/// The members of the workspace `build` selects.
+///
+/// # Errors
+/// Fails when cargo cannot be run or its output is unreadable.
+pub fn members(build: &BuildSelection) -> Result<Vec<String>, Error> {
+    parse_members(&metadata_json(build, false)?)
+}
+
 /// `cargo metadata` output for the workspace `build` selects; `with_deps` also lists every
 /// dependency, which is far larger.
 fn metadata_json(build: &BuildSelection, with_deps: bool) -> Result<String, CargoError> {
@@ -234,6 +251,12 @@ mod tests {
 
         assert_eq!(own.package, "a");
         assert_eq!(own.features.get("default"), Some(&vec!["x".to_owned()]));
+    }
+
+    #[test]
+    fn every_package_of_a_no_deps_listing_is_a_member() {
+        assert_eq!(parse_members(TWO).unwrap(), vec!["a", "b"]);
+        assert!(parse_members("not json").is_err());
     }
 
     #[test]

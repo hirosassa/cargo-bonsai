@@ -16,6 +16,7 @@ use crate::timings::Timings;
 use crate::tree::Chain;
 use crate::unused::{self, Unused};
 use crate::why_live;
+use crate::workspace::{Status, Workspace};
 
 /// Millisecond precision: more digits only show float noise (`0.32000000000000006`).
 fn rounded(seconds: f64) -> f64 {
@@ -344,18 +345,85 @@ struct PlanBuild {
     command: String,
 }
 
+/// One member of a `--workspace` run: its report, or why it was left out.
+#[derive(Serialize)]
+struct MemberReport<T> {
+    package: String,
+    /// `null` when the member was skipped.
+    result: Option<T>,
+    /// Why the member was skipped; `null` when it ran.
+    skipped: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WorkspaceReport<T> {
+    members: Vec<MemberReport<T>>,
+}
+
+fn workspace_report<T, U>(
+    workspace: &Workspace<T>,
+    report: impl Fn(&T) -> U,
+) -> WorkspaceReport<U> {
+    WorkspaceReport {
+        members: workspace
+            .members
+            .iter()
+            .map(|member| match &member.status {
+                Status::Done(value) => MemberReport {
+                    package: member.package.clone(),
+                    result: Some(report(value)),
+                    skipped: None,
+                },
+                Status::Skipped(reason) => MemberReport {
+                    package: member.package.clone(),
+                    result: None,
+                    skipped: Some(reason.clone()),
+                },
+            })
+            .collect(),
+    }
+}
+
+/// `ablate --plan --workspace`: the plan of each member.
+///
+/// # Errors
+/// Fails only if serialisation does.
+pub fn ablate_plan_workspace(workspace: &Workspace<Plan>) -> Result<String, serde_json::Error> {
+    to_string(&workspace_report(workspace, ablate_plan_report))
+}
+
+/// `ablate --workspace`: the ablation of each member.
+///
+/// # Errors
+/// Fails only if serialisation does.
+pub fn ablate_workspace(workspace: &Workspace<Ablation>) -> Result<String, serde_json::Error> {
+    to_string(&workspace_report(workspace, ablate_report))
+}
+
+/// `unused --workspace`: the candidates of each member.
+///
+/// # Errors
+/// Fails only if serialisation does.
+pub fn unused_workspace(workspace: &Workspace<Unused>) -> Result<String, serde_json::Error> {
+    to_string(&workspace_report(workspace, unused_report))
+}
+
+/// `suggest --workspace`: the proposals of each member.
+///
+/// # Errors
+/// Fails only if serialisation does.
+pub fn suggest_workspace(workspace: &Workspace<Suggestions>) -> Result<String, serde_json::Error> {
+    to_string(&workspace_report(workspace, suggest_report))
+}
+
 #[derive(Serialize)]
 struct AblatePlan {
     package: String,
     builds: Vec<PlanBuild>,
 }
 
-/// The builds `ablate --plan` would run.
-///
-/// # Errors
-/// Fails only if serialisation does.
-pub fn ablate_plan(plan: &Plan) -> Result<String, serde_json::Error> {
-    to_string(&AblatePlan {
+fn ablate_plan_report(plan: &Plan) -> AblatePlan {
+    AblatePlan {
         package: plan.package.clone(),
         builds: plan
             .builds
@@ -366,7 +434,15 @@ pub fn ablate_plan(plan: &Plan) -> Result<String, serde_json::Error> {
                 command: b.command.clone(),
             })
             .collect(),
-    })
+    }
+}
+
+/// The builds `ablate --plan` would run.
+///
+/// # Errors
+/// Fails only if serialisation does.
+pub fn ablate_plan(plan: &Plan) -> Result<String, serde_json::Error> {
+    to_string(&ablate_plan_report(plan))
 }
 
 #[derive(Serialize)]
@@ -398,10 +474,8 @@ struct Ablate {
     rows: Vec<AblateRow>,
 }
 
-/// # Errors
-/// Fails only if serialisation does.
-pub fn ablate(result: &Ablation) -> Result<String, serde_json::Error> {
-    to_string(&Ablate {
+fn ablate_report(result: &Ablation) -> Ablate {
+    Ablate {
         package: result.package.clone(),
         baseline_bytes: result.baseline_bytes,
         rows: result
@@ -438,7 +512,13 @@ pub fn ablate(result: &Ablation) -> Result<String, serde_json::Error> {
                 out
             })
             .collect(),
-    })
+    }
+}
+
+/// # Errors
+/// Fails only if serialisation does.
+pub fn ablate(result: &Ablation) -> Result<String, serde_json::Error> {
+    to_string(&ablate_report(result))
 }
 
 #[derive(Serialize)]
@@ -470,10 +550,8 @@ struct UnusedReport {
     note: String,
 }
 
-/// # Errors
-/// Fails only if serialisation does.
-pub fn unused(result: &Unused) -> Result<String, serde_json::Error> {
-    to_string(&UnusedReport {
+fn unused_report(result: &Unused) -> UnusedReport {
+    UnusedReport {
         package: result.package.clone(),
         baseline_bytes: result.baseline_bytes,
         candidates: result
@@ -501,7 +579,13 @@ pub fn unused(result: &Unused) -> Result<String, serde_json::Error> {
             no_effect: result.no_effect,
         },
         note: unused::NOTES.join(" "),
-    })
+    }
+}
+
+/// # Errors
+/// Fails only if serialisation does.
+pub fn unused(result: &Unused) -> Result<String, serde_json::Error> {
+    to_string(&unused_report(result))
 }
 
 /// One edit. `kind` says which of the other fields are set.
@@ -570,10 +654,8 @@ fn suggested_change(change: &suggest::Change) -> SuggestedChange {
     }
 }
 
-/// # Errors
-/// Fails only if serialisation does.
-pub fn suggest(result: &Suggestions) -> Result<String, serde_json::Error> {
-    to_string(&SuggestReport {
+fn suggest_report(result: &Suggestions) -> SuggestReport {
+    SuggestReport {
         package: result.package.clone(),
         baseline_bytes: result.baseline_bytes,
         proposals: result
@@ -592,7 +674,13 @@ pub fn suggest(result: &Suggestions) -> Result<String, serde_json::Error> {
             untraced: result.untraced,
         },
         note: suggest::NOTES.join(" "),
-    })
+    }
+}
+
+/// # Errors
+/// Fails only if serialisation does.
+pub fn suggest(result: &Suggestions) -> Result<String, serde_json::Error> {
+    to_string(&suggest_report(result))
 }
 
 #[derive(Serialize)]
@@ -801,6 +889,40 @@ mod tests {
             required: 0,
             no_effect: 0,
         }
+    }
+
+    fn two_members(done: Unused) -> Workspace<Unused> {
+        use crate::workspace::Member;
+        Workspace {
+            members: vec![
+                Member {
+                    package: "app".to_owned(),
+                    status: Status::Done(done),
+                },
+                Member {
+                    package: "empty".to_owned(),
+                    status: Status::Skipped("no enabled feature to remove".to_owned()),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn a_workspace_report_names_each_member_and_keeps_the_single_package_report_inside() {
+        let single: Value = serde_json::from_str(&unused(&sample_unused()).unwrap()).unwrap();
+
+        let value: Value =
+            serde_json::from_str(&unused_workspace(&two_members(sample_unused())).unwrap())
+                .unwrap();
+
+        let members = value["members"].as_array().unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0]["package"], "app");
+        assert_eq!(members[0]["result"], single);
+        assert_eq!(members[0]["skipped"], Value::Null);
+        assert_eq!(members[1]["package"], "empty");
+        assert_eq!(members[1]["result"], Value::Null);
+        assert_eq!(members[1]["skipped"], "no enabled feature to remove");
     }
 
     fn sample_unused() -> crate::unused::Unused {
