@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cargo_bonsai::ablate::{self, AblateOptions};
@@ -11,6 +12,7 @@ use cargo_bonsai::cargo_tree::{self, TreeOptions};
 use cargo_bonsai::cargo_why::{self, WhyOptions};
 use cargo_bonsai::dep_graph;
 use cargo_bonsai::detail::Detail;
+use cargo_bonsai::diff::{self, Gate};
 use cargo_bonsai::json;
 use cargo_bonsai::lines;
 use cargo_bonsai::symbols;
@@ -86,6 +88,32 @@ enum Command {
         #[command(flatten)]
         options: AblateOptions,
     },
+    /// Compare two `report --json` outputs and show what grew or shrank
+    Diff {
+        /// `report --json` output of the baseline (e.g. from main)
+        base: PathBuf,
+        /// `report --json` output to compare against it
+        head: PathBuf,
+        /// How many of the largest dependency changes to list
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        /// Exit with status 1 when the total (the package plus the exclusive cost of its
+        /// dependencies) grew by more than the allowed increase
+        #[arg(long)]
+        fail_on_increase: bool,
+        /// With `--fail-on-increase`, bytes the total may grow by before failing
+        #[arg(
+            long,
+            value_name = "BYTES",
+            default_value_t = 0,
+            requires = "fail_on_increase"
+        )]
+        max_increase_bytes: u64,
+        /// With `--fail-on-increase`, seconds the total may grow by before failing: wall-clock
+        /// time is noisy, so 0 fails on jitter
+        #[arg(long, value_name = "SECONDS", default_value_t = 0.0, requires = "fail_on_increase", value_parser = non_negative_seconds)]
+        max_increase_seconds: f64,
+    },
     /// Show the reference chain that keeps a symbol in the linked binary
     Why {
         /// Part of the symbol's demangled name, e.g. `serde_json::de::from_str`
@@ -114,6 +142,23 @@ enum Outcome {
     Why(Vec<why_live::Chain>),
     Ablate(ablate::Ablation),
     AblatePlan(ablate::Plan),
+    Diff(diff::Diff, Option<diff::Verdict>, usize),
+}
+
+impl Outcome {
+    /// True when a gate was asked for and the result broke it.
+    fn gate_failed(&self) -> bool {
+        matches!(self, Self::Diff(_, Some(verdict), _) if !verdict.passed())
+    }
+}
+
+fn non_negative_seconds(text: &str) -> Result<f64, String> {
+    let seconds: f64 = text.parse().map_err(|e| format!("{e}"))?;
+    if seconds.is_finite() && seconds >= 0.0 {
+        Ok(seconds)
+    } else {
+        Err("must be a finite number of seconds, 0 or more".to_owned())
+    }
 }
 
 fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
@@ -196,6 +241,20 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
         Command::Ablate { options } => Ok(Outcome::Ablate(ablate::run(&options, &mut |step| {
             eprintln!("building {step}...");
         })?)),
+        Command::Diff {
+            base,
+            head,
+            top,
+            fail_on_increase,
+            max_increase_bytes,
+            max_increase_seconds,
+        } => {
+            let gate = fail_on_increase.then_some(Gate {
+                max_bytes: max_increase_bytes,
+                max_seconds: max_increase_seconds,
+            });
+            run_diff(&base, &head, top, gate)
+        }
         Command::Why { symbol, options } => {
             cargo_why::ensure_supported()?;
             let built = cargo_why::build(&options)?;
@@ -204,6 +263,17 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             Ok(Outcome::Why(why_live::parse(&report)?))
         }
     }
+}
+
+fn run_diff(
+    base: &Path,
+    head: &Path,
+    top: usize,
+    gate: Option<Gate>,
+) -> Result<Outcome, Box<dyn Error>> {
+    let result = diff::compare(&diff::load(base)?, &diff::load(head)?)?;
+    let verdict = gate.map(|gate| diff::check(&result, gate));
+    Ok(Outcome::Diff(result, verdict, top))
 }
 
 /// Directories that source paths are shown relative to: the workspace root, both as cargo
@@ -238,6 +308,10 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
         (Outcome::Ablate(result), true) => json::ablate(result),
         (Outcome::AblatePlan(plan), false) => Ok(text::ablate_plan(plan)),
         (Outcome::AblatePlan(plan), true) => json::ablate_plan(plan),
+        (Outcome::Diff(result, verdict, top), false) => {
+            Ok(text::diff(result, verdict.as_ref(), *top))
+        }
+        (Outcome::Diff(result, verdict, top), true) => json::diff(result, verdict.as_ref(), *top),
     }
 }
 
@@ -246,16 +320,21 @@ fn main() -> ExitCode {
     let result = run(args.command)
         .map_err(|e| e.to_string())
         .and_then(|outcome| {
-            render(&outcome, args.json).map_err(|e| format!("failed to render JSON: {e}"))
+            let output =
+                render(&outcome, args.json).map_err(|e| format!("failed to render JSON: {e}"))?;
+            Ok((outcome.gate_failed(), output))
         })
-        .and_then(|output| {
+        .and_then(|(gate_failed, output)| {
             io::stdout()
                 .lock()
                 .write_all(output.as_bytes())
-                .map_err(|e| format!("failed to write to stdout: {e}"))
+                .map_err(|e| format!("failed to write to stdout: {e}"))?;
+            Ok(gate_failed)
         });
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::SUCCESS,
+        // The verdict is already in the output; a failing status is what CI acts on.
+        Ok(true) => ExitCode::FAILURE,
         Err(message) => {
             // stderr is the last-resort channel: if even that fails there is nothing left to do.
             #[expect(

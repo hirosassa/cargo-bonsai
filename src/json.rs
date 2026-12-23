@@ -9,6 +9,7 @@ use crate::ablate::{Ablation, Outcome, Plan};
 use crate::breakdown::Breakdown;
 use crate::cost::Cost;
 use crate::detail::Detail;
+use crate::diff::{self, Diff, Kind, Verdict};
 use crate::symbols;
 use crate::timings::Timings;
 use crate::tree::Chain;
@@ -438,6 +439,154 @@ pub fn ablate(result: &Ablation) -> Result<String, serde_json::Error> {
     })
 }
 
+#[derive(Serialize)]
+struct Measured {
+    seconds: f64,
+    bytes: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct Change {
+    seconds: f64,
+    /// `null` when either report has no sizes.
+    bytes: Option<i64>,
+}
+
+impl From<diff::Delta> for Change {
+    fn from(delta: diff::Delta) -> Self {
+        Self {
+            seconds: rounded(delta.seconds),
+            bytes: delta.bytes,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Compared {
+    base: Measured,
+    head: Measured,
+    delta: Change,
+}
+
+impl From<&diff::Compared> for Compared {
+    fn from(c: &diff::Compared) -> Self {
+        let measured = |a: diff::Amount| Measured {
+            seconds: rounded(a.seconds),
+            bytes: a.bytes,
+        };
+        Self {
+            base: measured(c.base),
+            head: measured(c.head),
+            delta: c.delta.into(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct DiffDependency {
+    name: String,
+    /// `added`, `removed` or `changed`.
+    change: &'static str,
+    base_version: Option<String>,
+    head_version: Option<String>,
+    exclusive: Change,
+    exclusive_crates: i64,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum DiffViolation {
+    Size {
+        increase_bytes: i64,
+        allowed_bytes: u64,
+    },
+    Time {
+        increase_seconds: f64,
+        allowed_seconds: f64,
+    },
+}
+
+#[derive(Serialize)]
+struct DiffGate {
+    passed: bool,
+    max_increase_bytes: u64,
+    max_increase_seconds: f64,
+    violations: Vec<DiffViolation>,
+}
+
+#[derive(Serialize)]
+struct DiffOutput {
+    base_package: String,
+    head_package: String,
+    sizes_comparable: bool,
+    /// The package plus the exclusive cost of every dependency.
+    total: Compared,
+    package: Compared,
+    unattributed_bytes_delta: Option<i64>,
+    /// Largest time change first.
+    dependencies: Vec<DiffDependency>,
+    omitted_dependencies: usize,
+    unchanged_dependencies: usize,
+    /// Only present with `--fail-on-increase`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate: Option<DiffGate>,
+}
+
+/// # Errors
+/// Fails only if serialisation does.
+pub fn diff(
+    result: &Diff,
+    verdict: Option<&Verdict>,
+    top: usize,
+) -> Result<String, serde_json::Error> {
+    to_string(&DiffOutput {
+        base_package: result.base_package.clone(),
+        head_package: result.head_package.clone(),
+        sizes_comparable: result.sizes_comparable,
+        total: (&result.total).into(),
+        package: (&result.own).into(),
+        unattributed_bytes_delta: result.unattributed_bytes,
+        dependencies: result
+            .changes
+            .iter()
+            .take(top)
+            .map(|c| DiffDependency {
+                name: c.name.clone(),
+                change: match c.kind {
+                    Kind::Added => "added",
+                    Kind::Removed => "removed",
+                    Kind::Changed => "changed",
+                },
+                base_version: c.base_version.clone(),
+                head_version: c.head_version.clone(),
+                exclusive: c.exclusive.into(),
+                exclusive_crates: c.crates,
+            })
+            .collect(),
+        omitted_dependencies: result.changes.len().saturating_sub(top),
+        unchanged_dependencies: result.unchanged,
+        gate: verdict.map(|v| DiffGate {
+            passed: v.passed(),
+            max_increase_bytes: v.gate.max_bytes,
+            max_increase_seconds: v.gate.max_seconds,
+            violations: v
+                .violations
+                .iter()
+                .map(|violation| match *violation {
+                    diff::Violation::Size { increase, allowed } => DiffViolation::Size {
+                        increase_bytes: increase,
+                        allowed_bytes: allowed,
+                    },
+                    diff::Violation::Time { increase, allowed } => DiffViolation::Time {
+                        increase_seconds: rounded(increase),
+                        allowed_seconds: allowed,
+                    },
+                })
+                .collect(),
+        }),
+    })
+}
+
 #[cfg(test)]
 #[expect(
     clippy::unwrap_used,
@@ -667,5 +816,65 @@ mod tests {
                 "no_line_info_bytes": 7
             })
         );
+    }
+
+    #[test]
+    fn diff_schema_is_pinned() {
+        let diff = crate::test_support::sample_diff();
+        let verdict = crate::diff::check(
+            &diff,
+            crate::diff::Gate {
+                max_bytes: 1024,
+                max_seconds: 0.5,
+            },
+        );
+
+        let value = parsed(&super::diff(&diff, Some(&verdict), 1).unwrap());
+
+        assert_eq!(
+            value,
+            json!({
+                "base_package": "app v1.0.0",
+                "head_package": "app v1.0.0",
+                "sizes_comparable": true,
+                "total": {
+                    "base": {"seconds": 2.0, "bytes": 2000},
+                    "head": {"seconds": 2.75, "bytes": 5072},
+                    "delta": {"seconds": 0.75, "bytes": 3072}
+                },
+                "package": {
+                    "base": {"seconds": 1.0, "bytes": 1000},
+                    "head": {"seconds": 1.0, "bytes": 1000},
+                    "delta": {"seconds": 0.0, "bytes": 0}
+                },
+                "unattributed_bytes_delta": 0,
+                "dependencies": [{
+                    "name": "a",
+                    "change": "changed",
+                    "base_version": "1.0.0",
+                    "head_version": "1.0.0",
+                    "exclusive": {"seconds": 0.5, "bytes": 1024},
+                    "exclusive_crates": 0
+                }],
+                "omitted_dependencies": 1,
+                "unchanged_dependencies": 0,
+                "gate": {
+                    "passed": false,
+                    "max_increase_bytes": 1024,
+                    "max_increase_seconds": 0.5,
+                    "violations": [
+                        {"kind": "size", "increase_bytes": 3072, "allowed_bytes": 1024},
+                        {"kind": "time", "increase_seconds": 0.75, "allowed_seconds": 0.5}
+                    ]
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn diff_json_has_no_gate_without_the_flag() {
+        let value = parsed(&super::diff(&crate::test_support::sample_diff(), None, 5).unwrap());
+
+        assert!(value.get("gate").is_none());
     }
 }

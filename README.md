@@ -161,6 +161,37 @@ Out of scope for now: switching features of dependencies that are written into t
 dependency declaration itself (that would mean rewriting `Cargo.toml`), several packages
 at once, and workspace-wide feature unification.
 
+## `diff`: did this change make the build bigger or slower?
+
+Save `report --json` on the base branch and on your branch, then compare the two files.
+Nothing is built: `diff` only reads the JSON.
+
+```sh
+cargo bonsai --json report --release --top 1000 > base.json   # on main
+cargo bonsai --json report --release --top 1000 > head.json   # on the branch
+cargo bonsai diff base.json head.json
+```
+
+Pass a `--top` large enough to include every dependency to `report`; a truncated list
+would show the cut-off dependencies as added or removed. The output gives the change of the
+total (the package itself plus the exclusive cost of each dependency) and of every
+dependency that was added, removed or changed, largest time change first. Crates that
+appear in several versions are matched by `name@version`. Sizes are compared only when both
+reports have a binary; `--json` adds the same data as a separate, pinned schema.
+
+To fail CI when the build grew:
+
+```sh
+cargo bonsai diff base.json head.json --fail-on-increase \
+    --max-increase-bytes 4096 --max-increase-seconds 2
+```
+
+The exit status is 1 when the total grew by more than the allowed increase (the verdict is
+printed first). The default allowance is 0, which also fails on jitter: build times are
+wall-clock sums that overlap in parallel builds, so they are a rough guide rather than a
+benchmark. Give `--max-increase-seconds` some headroom, or gate on size only with a large
+seconds value. Sizes are exact for the same toolchain and profile.
+
 ## JSON output
 
 Few or no dependencies (including `no_std` crates)? Size by module instead of by crate:

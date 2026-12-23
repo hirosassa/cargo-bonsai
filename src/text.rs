@@ -4,6 +4,7 @@ use crate::ablate::{Ablation, Outcome, Plan};
 use crate::breakdown::{Breakdown, Row};
 use crate::cost::Cost;
 use crate::detail::Detail;
+use crate::diff::{DependencyChange, Diff, Kind, Verdict, Violation};
 use crate::lines::FileSizes;
 use crate::symbols;
 use crate::timings::{Timings, Unit};
@@ -436,6 +437,145 @@ pub fn report_with(breakdown: &Breakdown, top: usize, detail: &Detail) -> String
     sections.join("\n")
 }
 
+fn plus_bytes(bytes: i64) -> String {
+    if bytes > 0 {
+        format!("+{}", format_bytes(bytes.unsigned_abs()))
+    } else {
+        signed_bytes(bytes)
+    }
+}
+
+fn plus_seconds(seconds: f64) -> String {
+    let text = signed_seconds(seconds);
+    if seconds > 0.0 && text != "0.00" {
+        format!("+{text}s")
+    } else {
+        format!("{text}s")
+    }
+}
+
+fn plus_count(count: i64) -> String {
+    if count > 0 {
+        format!("+{count}")
+    } else {
+        count.to_string()
+    }
+}
+
+fn change_label(change: &DependencyChange) -> String {
+    match (&change.base_version, &change.head_version) {
+        (Some(base), Some(head)) if base != head => {
+            format!("{} {base} -> {head}", change.name)
+        }
+        (_, Some(version)) | (Some(version), None) => format!("{} v{version}", change.name),
+        (None, None) => change.name.clone(),
+    }
+}
+
+fn violation_text(violation: &Violation) -> String {
+    match violation {
+        Violation::Size { increase, allowed } => format!(
+            "total size grew by {}, more than the allowed {}",
+            plus_bytes(*increase),
+            format_bytes(*allowed)
+        ),
+        Violation::Time { increase, allowed } => format!(
+            "total time grew by {}, more than the allowed {}",
+            plus_seconds(*increase),
+            plus_seconds(*allowed)
+        ),
+    }
+}
+
+/// Renders the `diff` of two reports; `verdict` is present with `--fail-on-increase`.
+#[must_use]
+pub fn diff(diff: &Diff, verdict: Option<&Verdict>, top: usize) -> String {
+    let sized = diff.sizes_comparable;
+    let summary = |label: &str, c: &crate::diff::Compared| {
+        let size = if sized {
+            format!(
+                "  size {} -> {} ({})",
+                c.base.bytes.map_or_else(|| "-".to_owned(), format_bytes),
+                c.head.bytes.map_or_else(|| "-".to_owned(), format_bytes),
+                c.delta.bytes.map_or_else(|| "-".to_owned(), plus_bytes)
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "{label:<8} time {:.2}s -> {:.2}s ({}){size}",
+            c.base.seconds,
+            c.head.seconds,
+            plus_seconds(c.delta.seconds)
+        )
+    };
+    let mut lines = vec![
+        format!("{} -> {}", diff.base_package, diff.head_package),
+        summary("total", &diff.total),
+        summary("package", &diff.own),
+    ];
+    if let Some(bytes) = diff.unattributed_bytes {
+        lines.push(format!(
+            "not attributed to a package: {}",
+            plus_bytes(bytes)
+        ));
+    }
+    if !sized {
+        lines.push("sizes are not compared: one of the reports has no binary to size".to_owned());
+    }
+    lines.push(String::new());
+    if diff.changes.is_empty() {
+        lines.push("no dependency changed".to_owned());
+    } else {
+        lines.push("dependencies (exclusive cost, largest time change first)".to_owned());
+        for change in diff.changes.iter().take(top) {
+            let kind = match change.kind {
+                Kind::Added => "added",
+                Kind::Removed => "removed",
+                Kind::Changed => "changed",
+            };
+            let size = if sized {
+                change.exclusive.bytes.map_or_else(String::new, plus_bytes)
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "{kind:<7} {:>9} {size:>11} {:>4} crates  {}",
+                plus_seconds(change.exclusive.seconds),
+                plus_count(change.crates),
+                change_label(change)
+            ));
+        }
+        let hidden = diff.changes.len().saturating_sub(top);
+        if hidden > 0 {
+            lines.push(format!("({hidden} more changed dependencies)"));
+        }
+    }
+    if diff.unchanged > 0 {
+        lines.push(format!("{} dependencies unchanged", diff.unchanged));
+    }
+    if let Some(verdict) = verdict {
+        lines.push(String::new());
+        if verdict.passed() {
+            lines
+                .push("gate passed: the total did not grow beyond the allowed increase".to_owned());
+        } else {
+            lines.extend(
+                verdict
+                    .violations
+                    .iter()
+                    .map(|v| format!("gate FAILED: {}", violation_text(v))),
+            );
+        }
+    }
+    lines.push(String::new());
+    lines.push(
+        "Times are wall-clock sums that overlap in parallel builds: a rough guide, not a benchmark."
+            .to_owned(),
+    );
+    format!("{}\n", lines.join("\n"))
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test code")]
 mod tests {
@@ -787,5 +927,39 @@ mod tests {
         let text = report_with(&app_report(), 5, &files_detail(Some(2)));
 
         assert!(text.contains("folded to 2 path components"), "{text}");
+    }
+
+    #[test]
+    fn diff_lists_changes_and_the_gate_verdict() {
+        let diff = crate::test_support::sample_diff();
+        let verdict = crate::diff::check(&diff, crate::diff::Gate::default());
+
+        let text = super::diff(&diff, Some(&verdict), 10);
+
+        let expected = "app v1.0.0 -> app v1.0.0
+total    time 2.00s -> 2.75s (+0.75s)  size 1.9 KiB -> 4.9 KiB (+3.0 KiB)
+package  time 1.00s -> 1.00s (0.00s)  size 1000 B -> 1000 B (0 B)
+not attributed to a package: 0 B
+
+dependencies (exclusive cost, largest time change first)
+changed    +0.50s    +1.0 KiB    0 crates  a v1.0.0
+added      +0.25s    +2.0 KiB   +2 crates  new v0.1.0
+
+gate FAILED: total size grew by +3.0 KiB, more than the allowed 0 B
+gate FAILED: total time grew by +0.75s, more than the allowed 0.00s
+
+Times are wall-clock sums that overlap in parallel builds: a rough guide, not a benchmark.
+";
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn diff_truncates_to_top_and_omits_the_gate_without_the_flag() {
+        let diff = crate::test_support::sample_diff();
+
+        let text = super::diff(&diff, None, 1);
+
+        assert!(text.contains("(1 more changed dependencies)"), "{text}");
+        assert!(!text.contains("gate"), "{text}");
     }
 }
