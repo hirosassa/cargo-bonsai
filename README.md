@@ -12,6 +12,7 @@ cargo bonsai ablate -p <crate>            what does each feature of a crate cost
 cargo bonsai unused -p <crate>            which features can probably go?
 cargo bonsai suggest -p <crate>           which edits would switch them off?
 cargo bonsai unused --workspace           the same, for every workspace member
+cargo bonsai versions                     which crates are built in several versions?
 ```
 
 Rust has no tree shaking of the kind JavaScript bundlers do: a dependency you merely
@@ -24,6 +25,8 @@ everywhere. `cargo-bonsai` answers the questions that come before pruning:
   reads the critical path out of it.
 - **Which dependency should I drop first?** `report` attributes time and size to each
   direct dependency, counting only what removing it would actually save.
+- **Which crates are built twice?** `versions` lists every crate present in several
+  versions, who pulls each one in, and whether they could be unified.
 - **Why is this function still in my binary?** `why` asks the linker.
 - **What does this feature of mine cost?** `ablate` rebuilds without it and measures the
   difference, which also works when there are few or no dependencies to blame.
@@ -282,6 +285,41 @@ printed first). The default allowance is 0, which also fails on jitter: build ti
 wall-clock sums that overlap in parallel builds, so they are a rough guide rather than a
 benchmark. Give `--max-increase-seconds` some headroom, or gate on size only with a large
 seconds value. Sizes are exact for the same toolchain and profile.
+
+## `versions`: which crates are built in several versions?
+
+`cargo tree -d` shows the duplicates; `versions` also says how far each could be unified.
+It only runs `cargo tree`, so nothing is built and it takes a moment:
+
+```sh
+cargo bonsai versions                    # the selected package(s), like cargo's own default
+cargo bonsai versions -p app             # one package
+cargo bonsai versions --workspace        # every member together
+```
+
+For each crate with several versions (the most versions first, `--top` many) it lists:
+
+- every version and the packages that depend on it directly (`pulled in by`),
+- a shortest `path` from the examined package down to that version,
+- how that version relates to the highest one, which is where the others would be unified:
+  `compatible` (same caret range, e.g. `1.0.5` and `1.0.9`): `cargo update -p x@1.0.5
+  --precise 1.0.9` is enough, no manifest edit; or `not compatible`: the dependents must
+  move to a newer requirement. `0.x` and `0.0.x` follow cargo's rules (`0.3` and `0.4` do not
+  match, nor do `0.0.1` and `0.0.2`). A pre-release is always listed as not compatible:
+  whether it can move depends on a requirement written in a manifest, which `cargo tree`
+  does not show.
+
+The summary line counts the packages that would disappear if every crate were unified.
+That is a count of packages, not of time: nothing is built, so no times are shown.
+
+`report` leaves these crates *not attributed* in its size table (symbols carry no version),
+so **`versions` gives no size per version either**, and says so in its output. `--json`
+has the same data (`crates[].versions[]` with `parents`, `path` and
+`unify`: `target`, `compatible` or `needs_bump`) plus a `notes` entry about sizes. This
+is not `report --duplicates`, which is about generic functions instantiated several times.
+
+Dev-dependencies are left out, as in a normal build. Two packages with the same name and
+version but different sources (such as a `[patch]`) are listed as separate entries.
 
 ## JSON output
 

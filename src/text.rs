@@ -5,6 +5,7 @@ use crate::breakdown::{Breakdown, Row};
 use crate::cost::Cost;
 use crate::detail::Detail;
 use crate::diff::{DependencyChange, Diff, Kind, Verdict, Violation};
+use crate::duplicates::{self, DuplicateCrate, Duplicates, Unify, VersionUse};
 use crate::lines::FileSizes;
 use crate::suggest::{self, Change, Suggestions};
 use crate::symbols;
@@ -261,6 +262,76 @@ fn kept_on_section(kept_on: &[KeptOn]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Renders the crates built in several versions, the ones with the most versions first.
+#[must_use]
+pub fn duplicate_versions(result: &Duplicates, top: usize) -> String {
+    if result.crates.is_empty() {
+        return "No crate is built in more than one version.\n".to_owned();
+    }
+    let mut out = format!(
+        "{} crates are built in several versions; unifying them would drop {} packages.\n",
+        result.crates.len(),
+        result.extra_versions()
+    );
+    for krate in result.crates.iter().take(top) {
+        out.push('\n');
+        out.push_str(&duplicate_crate(krate));
+    }
+    let omitted = result.crates.len().saturating_sub(top);
+    if omitted > 0 {
+        out.push_str("\n... and ");
+        out.push_str(&omitted.to_string());
+        out.push_str(" more (see --top)\n");
+    }
+    out.push('\n');
+    out.push_str(duplicates::SIZE_NOTE);
+    out.push('\n');
+    out
+}
+
+fn duplicate_crate(krate: &DuplicateCrate) -> String {
+    let mut out = format!("{}: {} versions\n", krate.name, krate.versions.len());
+    let target = krate
+        .target()
+        .map(|p| p.version.as_str())
+        .unwrap_or_default();
+    for version in &krate.versions {
+        out.push_str(&duplicate_version(&krate.name, target, version));
+    }
+    out
+}
+
+fn duplicate_version(name: &str, target: &str, version: &VersionUse) -> String {
+    let package = &version.package;
+    let verdict = match version.unify {
+        Unify::Target => "highest: the others would move to it".to_owned(),
+        Unify::Compatible => format!(
+            "compatible: cargo update -p {name}@{} --precise {target}",
+            package.version
+        ),
+        Unify::NeedsBump => {
+            format!("not compatible with {target}: its dependents need a newer requirement")
+        }
+    };
+    let parents = if version.parents.is_empty() {
+        "(queried package)".to_owned()
+    } else {
+        version
+            .parents
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let path = version
+        .path
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" -> ");
+    format!("  {package}  [{verdict}]\n    pulled in by: {parents}\n    path: {path}\n")
 }
 
 /// Renders what each feature costs, the one that saves the most size first.
@@ -1414,6 +1485,79 @@ Times are wall-clock sums that overlap in parallel builds: a rough guide, not a 
 
         assert!(text.contains("(1 more changed dependencies)"), "{text}");
         assert!(!text.contains("gate"), "{text}");
+    }
+
+    fn duplicates_of(tree: &str) -> crate::duplicates::Duplicates {
+        crate::duplicates::find(&crate::dep_graph::parse(tree).unwrap())
+    }
+
+    #[test]
+    fn duplicate_versions_shows_parents_path_and_how_to_unify() {
+        let result = duplicates_of(
+            "0app v0.1.0\n1a v1.0.0\n2x v1.0.5\n1b v1.0.0\n2x v1.0.9\n1c v1.0.0\n2x v2.0.0\n",
+        );
+
+        let out = duplicate_versions(&result, 5);
+
+        assert!(
+            out.starts_with(
+                "1 crates are built in several versions; unifying them would drop 2 packages.\n"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("x: 3 versions\n"), "{out}");
+        assert!(out.contains("  x v1.0.5  [not compatible with 2.0.0: its dependents need a newer requirement]\n    pulled in by: a v1.0.0\n    path: app v0.1.0 -> a v1.0.0 -> x v1.0.5\n"), "{out}");
+        assert!(
+            out.contains("  x v2.0.0  [highest: the others would move to it]\n"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with(&format!("{}\n", crate::duplicates::SIZE_NOTE)),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn duplicate_versions_gives_the_command_for_a_compatible_pair() {
+        let result = duplicates_of("0app v0.1.0\n1x v1.0.5\n1x v1.0.9\n");
+
+        let out = duplicate_versions(&result, 5);
+
+        assert!(
+            out.contains("[compatible: cargo update -p x@1.0.5 --precise 1.0.9]"),
+            "{out}"
+        );
+        assert!(out.contains("pulled in by: app v0.1.0"), "{out}");
+    }
+
+    #[test]
+    fn duplicate_versions_says_when_a_root_is_the_repeated_package() {
+        let result = duplicates_of("0x v1.0.0\n0app v0.1.0\n1x v2.0.0\n");
+
+        let out = duplicate_versions(&result, 5);
+
+        assert!(out.contains("pulled in by: (queried package)\n"), "{out}");
+    }
+
+    #[test]
+    fn duplicate_versions_counts_the_crates_left_out_by_top() {
+        let result = duplicates_of("0app v0.1.0\n1a v1.0.0\n1a v2.0.0\n1b v1.0.0\n1b v2.0.0\n");
+
+        let out = duplicate_versions(&result, 1);
+
+        assert!(out.contains("a: 2 versions"), "{out}");
+        assert!(!out.contains("b: 2 versions"), "{out}");
+        assert!(out.contains("... and 1 more (see --top)"), "{out}");
+    }
+
+    #[test]
+    fn duplicate_versions_without_repeats_says_so() {
+        let result = duplicates_of("0app v0.1.0\n1x v1.0.0\n");
+
+        assert_eq!(
+            duplicate_versions(&result, 5),
+            "No crate is built in more than one version.\n"
+        );
     }
 
     #[test]

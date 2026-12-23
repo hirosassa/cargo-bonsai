@@ -13,6 +13,7 @@ use cargo_bonsai::cargo_why::{self, WhyOptions};
 use cargo_bonsai::dep_graph;
 use cargo_bonsai::detail::Detail;
 use cargo_bonsai::diff::{self, Gate};
+use cargo_bonsai::duplicates;
 use cargo_bonsai::json;
 use cargo_bonsai::lines;
 use cargo_bonsai::suggest;
@@ -129,6 +130,17 @@ enum Command {
         #[arg(long, value_name = "SECONDS", default_value_t = 0.0, requires = "fail_on_increase", value_parser = non_negative_seconds)]
         max_increase_seconds: f64,
     },
+    /// List crates built in several versions and who pulls each in (no build needed)
+    Versions {
+        /// How many crates to list, the ones with the most versions first
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        /// Examine every member of the workspace together
+        #[arg(long, conflicts_with = "package")]
+        workspace: bool,
+        #[command(flatten)]
+        build: BuildSelection,
+    },
     /// Show the reference chain that keeps a symbol in the linked binary
     Why {
         /// Part of the symbol's demangled name, e.g. `serde_json::de::from_str`
@@ -164,6 +176,7 @@ enum Outcome {
     UnusedWorkspace(Workspace<unused::Unused>),
     SuggestWorkspace(Workspace<suggest::Suggestions>),
     Diff(diff::Diff, Option<diff::Verdict>, usize),
+    Versions(duplicates::Duplicates, usize),
 }
 
 impl Outcome {
@@ -265,6 +278,11 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             });
             run_diff(&base, &head, top, gate)
         }
+        Command::Versions {
+            top,
+            workspace,
+            build,
+        } => run_versions(top, workspace, &build),
         Command::Why { symbol, options } => {
             cargo_why::ensure_supported()?;
             let built = cargo_why::build(&options)?;
@@ -326,6 +344,22 @@ fn run_report(
     Ok(Outcome::Report(
         breakdown_with_lib_names(&graph, &timings, sizes.as_ref(), &lib_names)?,
         detail,
+        top,
+    ))
+}
+
+fn run_versions(
+    top: usize,
+    workspace: bool,
+    build: &BuildSelection,
+) -> Result<Outcome, Box<dyn Error>> {
+    let listing = if workspace {
+        cargo_tree::run_forward_workspace(build, false)?
+    } else {
+        cargo_tree::run_forward(build, false)?
+    };
+    Ok(Outcome::Versions(
+        duplicates::find(&dep_graph::parse(&listing)?),
         top,
     ))
 }
@@ -425,6 +459,8 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
             Ok(text::diff(result, verdict.as_ref(), *top))
         }
         (Outcome::Diff(result, verdict, top), true) => json::diff(result, verdict.as_ref(), *top),
+        (Outcome::Versions(result, top), false) => Ok(text::duplicate_versions(result, *top)),
+        (Outcome::Versions(result, top), true) => json::duplicate_versions(result, *top),
     }
 }
 

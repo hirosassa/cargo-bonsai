@@ -10,6 +10,7 @@ use crate::breakdown::Breakdown;
 use crate::cost::Cost;
 use crate::detail::Detail;
 use crate::diff::{self, Diff, Kind, Verdict};
+use crate::duplicates::{self, Duplicates, Unify};
 use crate::suggest::{self, Suggestions};
 use crate::symbols;
 use crate::timings::Timings;
@@ -613,6 +614,74 @@ fn unused_report(result: &Unused) -> UnusedReport {
 /// Fails only if serialisation does.
 pub fn unused(result: &Unused) -> Result<String, serde_json::Error> {
     to_string(&unused_report(result))
+}
+
+#[derive(Serialize)]
+struct DuplicateVersion {
+    version: String,
+    /// The package as `cargo tree` prints it (source included).
+    package: String,
+    /// Direct dependents.
+    parents: Vec<String>,
+    /// A shortest chain from a queried package down to this version.
+    path: Vec<String>,
+    /// `target` (the highest version), `compatible` or `needs_bump`.
+    unify: &'static str,
+}
+
+#[derive(Serialize)]
+struct DuplicateCrate {
+    name: String,
+    /// Lowest version first.
+    versions: Vec<DuplicateVersion>,
+    /// Packages that disappear if every version moves onto the highest one.
+    extra_versions: usize,
+}
+
+#[derive(Serialize)]
+struct DuplicatesOutput {
+    duplicate_crates: usize,
+    extra_versions: usize,
+    crates: Vec<DuplicateCrate>,
+    omitted_crates: usize,
+    notes: Vec<&'static str>,
+}
+
+/// Several versions of one crate, who pulls each in, and how far they can be unified.
+///
+/// # Errors
+/// Fails when serialization does.
+pub fn duplicate_versions(result: &Duplicates, top: usize) -> Result<String, serde_json::Error> {
+    to_string(&DuplicatesOutput {
+        duplicate_crates: result.crates.len(),
+        extra_versions: result.extra_versions(),
+        crates: result
+            .crates
+            .iter()
+            .take(top)
+            .map(|c| DuplicateCrate {
+                name: c.name.clone(),
+                versions: c
+                    .versions
+                    .iter()
+                    .map(|v| DuplicateVersion {
+                        version: v.package.version.clone(),
+                        package: v.package.to_string(),
+                        parents: v.parents.iter().map(ToString::to_string).collect(),
+                        path: v.path.iter().map(ToString::to_string).collect(),
+                        unify: match v.unify {
+                            Unify::Target => "target",
+                            Unify::Compatible => "compatible",
+                            Unify::NeedsBump => "needs_bump",
+                        },
+                    })
+                    .collect(),
+                extra_versions: c.extra_versions(),
+            })
+            .collect(),
+        omitted_crates: result.crates.len().saturating_sub(top),
+        notes: vec![duplicates::SIZE_NOTE],
+    })
 }
 
 /// One edit. `kind` says which of the other fields are set.
@@ -1310,6 +1379,58 @@ mod tests {
         let value = parsed(&super::diff(&crate::test_support::sample_diff(), None, 5).unwrap());
 
         assert!(value.get("gate").is_none());
+    }
+
+    #[test]
+    fn duplicate_versions_schema_is_pinned() {
+        let graph = crate::dep_graph::parse(
+            "0app v0.1.0\n1a v1.0.0\n2x v1.0.0\n1b v1.0.0\n2x v1.0.5\n1c v1.0.0\n2x v2.0.0\n1y v1.0.0\n1z v1.0.0\n2y v2.0.0\n",
+        )
+        .unwrap();
+
+        let value = parsed(&duplicate_versions(&crate::duplicates::find(&graph), 1).unwrap());
+
+        assert_eq!(
+            value,
+            json!({
+                "duplicate_crates": 2,
+                "extra_versions": 3,
+                "crates": [{
+                    "name": "x",
+                    "extra_versions": 2,
+                    "versions": [
+                        {"version": "1.0.0", "package": "x v1.0.0", "parents": ["a v1.0.0"],
+                         "path": ["app v0.1.0", "a v1.0.0", "x v1.0.0"], "unify": "needs_bump"},
+                        {"version": "1.0.5", "package": "x v1.0.5", "parents": ["b v1.0.0"],
+                         "path": ["app v0.1.0", "b v1.0.0", "x v1.0.5"], "unify": "needs_bump"},
+                        {"version": "2.0.0", "package": "x v2.0.0", "parents": ["c v1.0.0"],
+                         "path": ["app v0.1.0", "c v1.0.0", "x v2.0.0"], "unify": "target"}
+                    ]
+                }],
+                "omitted_crates": 1,
+                "notes": [crate::duplicates::SIZE_NOTE]
+            })
+        );
+    }
+
+    #[test]
+    fn duplicate_versions_marks_semver_compatible_versions() {
+        let graph = crate::dep_graph::parse("0app v0.1.0\n1x v1.0.5\n1x v1.0.9\n").unwrap();
+
+        let value = parsed(&duplicate_versions(&crate::duplicates::find(&graph), 5).unwrap());
+
+        assert_eq!(value["crates"][0]["versions"][0]["unify"], "compatible");
+        assert_eq!(value["omitted_crates"], 0);
+    }
+
+    #[test]
+    fn duplicate_versions_without_repeats_is_empty() {
+        let graph = crate::dep_graph::parse("0app v0.1.0\n1x v1.0.0\n").unwrap();
+
+        let value = parsed(&duplicate_versions(&crate::duplicates::find(&graph), 5).unwrap());
+
+        assert_eq!(value["duplicate_crates"], 0);
+        assert_eq!(value["crates"], json!([]));
     }
 
     #[test]
