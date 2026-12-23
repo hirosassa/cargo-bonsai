@@ -14,6 +14,10 @@ pub type FeatureMap = BTreeMap<String, Vec<String>>;
 pub struct OwnFeatures {
     pub package: String,
     pub features: FeatureMap,
+    /// Where the package's `Cargo.toml` is.
+    pub manifest_path: String,
+    /// The directory of the workspace the package belongs to.
+    pub workspace_root: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -28,17 +32,23 @@ pub enum Error {
     SeveralPackages(String),
     #[error("`cargo metadata` listed no package")]
     NoPackage,
+    #[error("dependency features: {0}")]
+    DependencyFeatures(String),
 }
 
 #[derive(Deserialize)]
 struct Package {
     name: String,
     features: FeatureMap,
+    #[serde(default)]
+    manifest_path: String,
 }
 
 #[derive(Deserialize)]
 struct Metadata {
     packages: Vec<Package>,
+    #[serde(default)]
+    workspace_root: String,
 }
 
 /// Picks `package` (a name, or `name@version`) out of `cargo metadata` output; with no
@@ -48,6 +58,7 @@ struct Metadata {
 /// Fails when the output is unreadable or the package cannot be chosen.
 pub fn parse(json: &str, package: Option<&str>) -> Result<OwnFeatures, Error> {
     let metadata: Metadata = serde_json::from_str(json)?;
+    let workspace_root = metadata.workspace_root;
     let mut packages = metadata.packages;
     let chosen = match package {
         Some(spec) => {
@@ -75,6 +86,8 @@ pub fn parse(json: &str, package: Option<&str>) -> Result<OwnFeatures, Error> {
     Ok(OwnFeatures {
         package: chosen.name,
         features: chosen.features,
+        manifest_path: chosen.manifest_path,
+        workspace_root,
     })
 }
 
@@ -124,6 +137,32 @@ pub fn own_features(build: &BuildSelection) -> Result<OwnFeatures, Error> {
         &metadata_json(build, false)?,
         build.package.first().map(String::as_str),
     )
+}
+
+/// The features the package `build` selects writes out on its normal dependencies.
+///
+/// # Errors
+/// Fails when cargo cannot be run or its output is unreadable.
+pub fn dependency_features(
+    build: &BuildSelection,
+    package: &str,
+) -> Result<Vec<crate::dep_features::DepFeature>, Error> {
+    crate::dep_features::parse_candidates(&metadata_json(build, false)?, package)
+        .map_err(|e| Error::DependencyFeatures(e.to_string()))
+}
+
+/// The `Cargo.toml` cargo would use for `build`: `--manifest-path`, else the one found from
+/// the current directory.
+///
+/// # Errors
+/// Fails when cargo cannot be run.
+pub fn selected_manifest(build: &BuildSelection) -> Result<String, Error> {
+    if let Some(path) = &build.manifest_path {
+        return Ok(path.to_string_lossy().into_owned());
+    }
+    let mut cmd = cargo();
+    cmd.args(["locate-project", "--message-format", "plain"]);
+    Ok(run_command(cmd, "cargo locate-project")?.trim().to_owned())
 }
 
 #[derive(Deserialize)]

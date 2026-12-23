@@ -12,6 +12,7 @@ cargo bonsai ablate -p <crate>            what does each feature of a crate cost
 cargo bonsai unused -p <crate>            which features can probably go?
 cargo bonsai suggest -p <crate>           which edits would switch them off?
 cargo bonsai unused --workspace           the same, for every workspace member
+cargo bonsai unused --dep-features        ... and the features written on dependencies
 cargo bonsai report --workspace           the cost of each member's dependencies, member by member
 cargo bonsai versions                     which crates are built in several versions?
 ```
@@ -164,9 +165,10 @@ package's own recompile difference, from a single measurement: a rough guide, an
 for small crates. Size is the whole linked binary; `--json` also lists the size change per
 crate. Needs a single `-p`; sizes need a binary target (`--bin` to choose one).
 
-Out of scope for now: switching features of dependencies that are written into the
-dependency declaration itself (that would mean rewriting `Cargo.toml`), several packages
-at once, and workspace-wide feature unification.
+Features written into a dependency declaration (`tokio = { version = "1", features =
+["full"] }`) are measured with `--dep-features`; see [below](#--dep-features-features-written-on-a-dependency).
+Out of scope: several packages at once (use `--workspace`) and workspace-wide feature
+unification.
 
 ## `unused`: which features can probably go?
 
@@ -189,7 +191,8 @@ measurement.
 A build that still passes does not prove a feature is unused: `cfg(feature)` can change
 behaviour and tests can fail, so treat the list as candidates and run your tests without
 each one. `--json` adds `candidates`, `skipped` and a `note` with this caveat. The same
-limits as `ablate` apply: features written into a dependency declaration are not switched.
+limits as `ablate` apply; `--dep-features` adds the features written on dependency
+declarations.
 
 ## `suggest`: which edits switch them off?
 
@@ -217,6 +220,60 @@ this manifest, so it only appears as a count, as do features whose enabler was n
 Same options as `unused`. Each saving was measured on its own; the savings of several edits
 overlap and do not add up. As with `unused`, run your tests after an edit. `--json` adds the
 edits as `proposals[].changes` with a `kind` field.
+
+## `--dep-features`: features written on a dependency
+
+`ablate`, `unused` and `suggest` take `--dep-features` to also measure each feature that
+the package writes out on a normal dependency: with `tokio = { version = "1", features =
+["full"] }` there is a row `tokio/full` that shows what the build saves without `full`.
+Cargo has no flag for this, so the declaration has to change. **Your `Cargo.toml` is never
+written**: the project is copied to a temporary directory (a git repository by `git
+ls-files`, so ignored output and `node_modules` stay behind; otherwise everything except
+`target/` and `.git/`; `Cargo.lock`, `rust-toolchain` and `.cargo/` always come along), the
+copy's manifest is edited there, and every build, the baseline included, runs from the copy
+so that paths and cache keys match.
+
+```
+cargo bonsai ablate -p app --dep-features
+cargo bonsai unused -p app --dep-features
+cargo bonsai suggest -p app --dep-features     # "remove "full" from the features of `tokio`"
+cargo bonsai ablate -p app --dep-features --feature tokio/full   # just this one
+cargo bonsai ablate -p app --dep-features --plan                 # what would be built
+```
+
+Off by default: each such feature costs one more build, and the copy is made once per
+package (once per member with `--workspace`). A copy over 256 MiB is announced as large.
+The temporary directory is removed when the command ends; if the process is killed (for
+example by Ctrl-C at the wrong moment) it can stay in your system's temporary directory
+under `.tmp*` and can simply be deleted.
+
+How the cases come out:
+
+- **Where it is found.** The candidates come from `cargo metadata` (so renamed
+  dependencies and `[target.'cfg(..)'.dependencies]` need no special handling); the edit
+  removes the feature from every declaration of that dependency in the package's manifest,
+  however it is spelled (inline table, `[dependencies.x]`, dotted keys).
+- **`workspace = true`.** A feature written in the root's `[workspace.dependencies]` is
+  removed there. It is shared by every member that inherits the dependency, so `suggest`
+  says "in the workspace root ... affects every member that inherits it", and `--json` lists
+  `places: ["workspace_root"]` (`"member"` for the member's own declaration).
+- **Path dependencies outside the project** keep working: in the copy they get absolute
+  paths (also in `[workspace.dependencies]`, `[patch]` and `[replace]`); paths inside the
+  project stay relative and use the copy's files.
+- A feature that does not build without it is a `build failed` row, as for `ablate`. If
+  `Cargo.toml` cannot be edited for a feature that cargo reports, that is shown the same way.
+- Only normal dependencies; dev and build dependencies are not measured, and neither is
+  `default-features` (only features listed in `features = [..]`).
+- If another dependent also enables the same feature on the dependency, removing it here
+  changes nothing: the row then shows no effect. (The "kept on by another member" note
+  of `--workspace` covers the package's own features only.)
+- Settings above the project are not seen from the copy: a `~/.cargo/config.toml` or a
+  `.cargo/` in a parent directory, and relative paths inside the project's own
+  `.cargo/config.toml`. A project that depends on them may build differently there.
+
+`--json` adds a `dependency` object (`package`, `key`, `feature`, `places`) to the rows and
+candidates, a `remove_dependency_feature` kind to `suggest`'s changes, and `in_copy` /
+`dependency` to `--plan` builds; none of these appear without `--dep-features`.
 
 ## `--workspace`: every member at once
 

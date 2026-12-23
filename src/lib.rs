@@ -9,6 +9,7 @@ pub mod cargo_why;
 pub mod cost;
 pub mod dep_features;
 pub mod dep_graph;
+pub mod dep_session;
 pub mod detail;
 pub mod diff;
 pub mod duplicates;

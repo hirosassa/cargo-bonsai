@@ -83,6 +83,14 @@ pub fn parse_candidates(json: &str, package: &str) -> Result<Vec<DepFeature>, Er
     Ok(found)
 }
 
+impl DepFeature {
+    /// `key/feature`, the way cargo itself names a feature of a dependency.
+    #[must_use]
+    pub fn label(&self) -> String {
+        format!("{}/{}", self.key, self.feature)
+    }
+}
+
 /// Where a feature was written out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {

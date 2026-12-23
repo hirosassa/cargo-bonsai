@@ -13,7 +13,9 @@ use std::path::Path;
 use crate::cargo_args::{BuildSelection, CargoError, cargo};
 use crate::cargo_build::{self, BuildError, ReportBuild, TimeOptions};
 use crate::cargo_messages::BuiltUnit;
-use crate::cargo_metadata::{self, FeatureMap};
+use crate::cargo_metadata::{self, FeatureMap, OwnFeatures};
+use crate::dep_features::{DepFeature, Place};
+use crate::dep_session::{self, Session};
 use crate::symbols;
 use crate::timings::{self, Timings};
 use crate::unification::{self, KeptOn};
@@ -41,6 +43,8 @@ pub enum Error {
     Symbols(#[from] symbols::Error),
     #[error(transparent)]
     Unification(#[from] unification::Error),
+    #[error(transparent)]
+    Session(#[from] dep_session::Error),
     #[error("a size difference does not fit in 64 bits")]
     Overflow,
 }
@@ -61,6 +65,11 @@ pub struct AblateOptions {
     /// Examine every member of the workspace, one after the other, instead of one package
     #[arg(long, conflicts_with_all = ["package", "feature", "bin"])]
     pub workspace: bool,
+    /// Also remove each feature written out on a dependency (`tokio = { features = ["full"] }`),
+    /// as `dep/feature`. Every build then runs in a throw-away copy of the project: your
+    /// Cargo.toml is never changed
+    #[arg(long)]
+    pub dep_features: bool,
 }
 
 /// The features a build with these flags asks for by name: the requested ones and
@@ -220,18 +229,45 @@ pub struct PlannedBuild {
     pub feature: Option<String>,
     pub also_removed: Vec<String>,
     pub command: String,
+    /// The build removes a feature written on a dependency (`feature` is `dep/feature`).
+    pub dependency: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Plan {
     pub package: String,
     pub builds: Vec<PlannedBuild>,
+    /// Every build runs in a throw-away copy of the project.
+    pub in_copy: bool,
 }
 
 struct Prepared {
-    package: String,
+    own: OwnFeatures,
     baseline: BuildSelection,
     variants: Vec<Variant>,
+    /// The dependency features to remove, when `--dep-features` asked for them.
+    deps: Vec<DepFeature>,
+}
+
+/// The dependency features to measure: all of them, or the `dep/feature` names among
+/// `requested` when features were named.
+fn dependency_targets(options: &AblateOptions, package: &str) -> Result<Vec<DepFeature>, Error> {
+    if !options.dep_features {
+        return Ok(Vec::new());
+    }
+    let all = cargo_metadata::dependency_features(&options.options.build, package)?;
+    if options.feature.is_empty() {
+        return Ok(all);
+    }
+    for name in options.feature.iter().filter(|f| f.contains('/')) {
+        if !all.iter().any(|d| d.label() == *name) {
+            return Err(Error::UnknownFeature(name.clone()));
+        }
+    }
+    Ok(all
+        .into_iter()
+        .filter(|d| options.feature.contains(&d.label()))
+        .collect())
 }
 
 fn prepare(options: &AblateOptions) -> Result<Prepared, Error> {
@@ -241,10 +277,29 @@ fn prepare(options: &AblateOptions) -> Result<Prepared, Error> {
     }
     let own = cargo_metadata::own_features(build)?;
     let roots = requested_features(&own.features, build);
+    let deps = dependency_targets(options, &own.package)?;
+    // `dep/feature` names are not features of this package; with them alone, only those run.
+    let own_targets: Vec<String> = options
+        .feature
+        .iter()
+        .filter(|f| !(options.dep_features && f.contains('/')))
+        .cloned()
+        .collect();
+    let dependencies_only =
+        options.dep_features && !options.feature.is_empty() && own_targets.is_empty();
+    let variants = if dependencies_only {
+        Vec::new()
+    } else {
+        match variants(&own.features, &roots, &own_targets) {
+            Err(Error::NothingToRemove) if !deps.is_empty() => Vec::new(),
+            other => other?,
+        }
+    };
     Ok(Prepared {
-        package: own.package,
         baseline: build.clone(),
-        variants: variants(&own.features, &roots, &options.feature)?,
+        variants,
+        deps,
+        own,
     })
 }
 
@@ -261,15 +316,24 @@ pub fn plan(options: &AblateOptions) -> Result<Plan, Error> {
         feature: None,
         also_removed: Vec::new(),
         command: line(&prepared.baseline),
+        dependency: false,
     }];
     builds.extend(prepared.variants.iter().map(|v| PlannedBuild {
         feature: Some(v.feature.clone()),
         also_removed: v.also_removed.clone(),
         command: line(&v.selection(&prepared.baseline)),
+        dependency: false,
+    }));
+    builds.extend(prepared.deps.iter().map(|d| PlannedBuild {
+        feature: Some(d.label()),
+        also_removed: Vec::new(),
+        command: line(&prepared.baseline),
+        dependency: true,
     }));
     Ok(Plan {
-        package: prepared.package,
+        package: prepared.own.package,
         builds,
+        in_copy: !prepared.deps.is_empty(),
     })
 }
 
@@ -323,9 +387,24 @@ pub enum Outcome {
 
 #[derive(Debug, PartialEq)]
 pub struct Row {
+    /// A feature of the package, or `dep/feature` for one written on a dependency.
     pub feature: String,
     pub also_removed: Vec<String>,
     pub outcome: Outcome,
+    /// Set for a feature written on a dependency declaration.
+    pub dependency: Option<DepOrigin>,
+}
+
+/// Where a dependency feature was written, so that a fix can name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepOrigin {
+    /// The dependency's package name.
+    pub package: String,
+    /// What the manifest calls it.
+    pub key: String,
+    pub feature: String,
+    /// Empty when the feature was not found in the manifest (the row is then a failure).
+    pub places: Vec<Place>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -481,12 +560,24 @@ fn first_line(error: &BuildError) -> String {
 /// Fails when the baseline cannot be built or measured, or the features cannot be worked out.
 pub fn run(options: &AblateOptions, progress: &mut dyn FnMut(&str)) -> Result<Ablation, Error> {
     let prepared = prepare(options)?;
+    let package = prepared.own.package.clone();
     // Before the builds: a failure here should not cost a full ablation.
     let kept_on = unification::find(
-        &prepared.package,
+        &package,
         &prepared.baseline,
         prepared.variants.iter().map(|v| v.feature.as_str()),
     )?;
+    let session = if prepared.deps.is_empty() {
+        None
+    } else {
+        Some(open_session(&prepared.own, progress)?)
+    };
+    // Every build, the baseline too, runs from the same place: a copy lives at another path,
+    // and paths reach crate hashes and the build cache.
+    let mut baseline_selection = prepared.baseline.clone();
+    if let Some(session) = &session {
+        baseline_selection.manifest_path = Some(session.manifest_path().to_path_buf());
+    }
     let target_dir = tempfile::tempdir()?;
     let bin = options.bin.as_deref();
     let build_in = |dir: &Path, selection: &BuildSelection| {
@@ -497,51 +588,126 @@ pub fn run(options: &AblateOptions, progress: &mut dyn FnMut(&str)) -> Result<Ab
         };
         cargo_build::run_for_report_in(dir, &with, bin)
     };
+    let total = prepared
+        .variants
+        .len()
+        .saturating_add(prepared.deps.len())
+        .saturating_add(1);
 
-    progress(&format!(
-        "baseline (1/{})",
-        prepared.variants.len().saturating_add(1)
-    ));
+    progress(&format!("baseline (1/{total})"));
     let baseline =
-        measure(&build_in(target_dir.path(), &prepared.baseline).map_err(Error::Baseline)?)?;
+        measure(&build_in(target_dir.path(), &baseline_selection).map_err(Error::Baseline)?)?;
 
     let mut rows = Vec::new();
     let mut seen: BTreeMap<Vec<String>, Result<Measurement, String>> = BTreeMap::new();
     for (i, variant) in prepared.variants.iter().enumerate() {
         progress(&format!(
-            "without `{}` ({}/{})",
+            "without `{}` ({}/{total})",
             variant.feature,
             i.saturating_add(2),
-            prepared.variants.len().saturating_add(1)
         ));
         // Two features can leave the same remainder (`std` and the `default` that enables it).
         // The second build would be all cache hits and measure nothing, so reuse the first.
         let result = match seen.entry(variant.features.clone()) {
             Entry::Occupied(done) => done.into_mut(),
             Entry::Vacant(slot) => slot.insert(
-                match build_in(target_dir.path(), &variant.selection(&prepared.baseline)) {
+                match build_in(target_dir.path(), &variant.selection(&baseline_selection)) {
                     Ok(built) => Ok(measure(&built)?),
                     Err(error) => Err(first_line(&error)),
                 },
             ),
         };
         let outcome = match result {
-            Ok(without) => Outcome::Built(compare(&prepared.package, &baseline, without)?),
+            Ok(without) => Outcome::Built(compare(&package, &baseline, without)?),
             Err(error) => Outcome::Failed(error.clone()),
         };
         rows.push(Row {
             feature: variant.feature.clone(),
             also_removed: variant.also_removed.clone(),
             outcome,
+            dependency: None,
         });
+    }
+    if let Some(session) = &session {
+        for (i, dep) in prepared.deps.iter().enumerate() {
+            progress(&format!(
+                "without `{}` written on the dependency ({}/{total})",
+                dep.label(),
+                i.saturating_add(prepared.variants.len()).saturating_add(2),
+            ));
+            let (outcome, places) =
+                measure_without_dependency_feature(session, dep, &package, &baseline, || {
+                    build_in(target_dir.path(), &baseline_selection)
+                })?;
+            rows.push(Row {
+                feature: dep.label(),
+                also_removed: Vec::new(),
+                outcome,
+                dependency: Some(DepOrigin {
+                    package: dep.package.clone(),
+                    key: dep.key.clone(),
+                    feature: dep.feature.clone(),
+                    places,
+                }),
+            });
+        }
     }
     sort_rows(&mut rows);
     Ok(Ablation {
-        package: prepared.package,
+        package,
         baseline_bytes: baseline.binary_bytes,
         rows,
         kept_on,
     })
+}
+
+/// Copies the project for the builds that edit a manifest, and says so: a big copy is slow
+/// to make and every build runs from it.
+fn open_session(own: &OwnFeatures, progress: &mut dyn FnMut(&str)) -> Result<Session, Error> {
+    let session = Session::open(own)?;
+    let copy = session.copy();
+    let mib = copy.bytes.checked_div(1_048_576).unwrap_or(0);
+    let large = if copy.bytes > crate::project_copy::LARGE_COPY_BYTES {
+        "; that is large, so check for files that do not belong in the build"
+    } else {
+        ""
+    };
+    progress(&format!(
+        "a throw-away copy of the project ({} files, {mib} MiB){large}",
+        copy.files
+    ));
+    Ok(session)
+}
+
+/// Builds with `dep` taken out of the copy's manifest, then puts the manifest back whatever
+/// came of the build. A feature that is not in the manifest, or a build that fails, is a
+/// failed row, not an error.
+fn measure_without_dependency_feature(
+    session: &Session,
+    dep: &DepFeature,
+    package: &str,
+    baseline: &Measurement,
+    run_build: impl FnOnce() -> Result<ReportBuild, BuildError>,
+) -> Result<(Outcome, Vec<Place>), Error> {
+    let places = match session.remove(dep) {
+        Ok(places) => places,
+        Err(dep_session::Error::Edit(not_found)) => {
+            session.restore()?;
+            return Ok((Outcome::Failed(not_found.to_string()), Vec::new()));
+        }
+        Err(other) => {
+            // Best effort: the error being returned is the one that matters.
+            session.restore().ok();
+            return Err(other.into());
+        }
+    };
+    let result = run_build();
+    session.restore()?;
+    let outcome = match result {
+        Ok(done) => Outcome::Built(compare(package, baseline, &measure(&done)?)?),
+        Err(error) => Outcome::Failed(first_line(&error)),
+    };
+    Ok((outcome, places))
 }
 
 /// A member with no enabled feature has nothing to measure: it is left out rather than
@@ -931,6 +1097,7 @@ mod tests {
         Row {
             feature: feature.to_owned(),
             also_removed: Vec::new(),
+            dependency: None,
             outcome: Outcome::Built(Delta {
                 bytes,
                 seconds,
@@ -946,6 +1113,7 @@ mod tests {
             Row {
                 feature: "broken".to_owned(),
                 also_removed: Vec::new(),
+                dependency: None,
                 outcome: Outcome::Failed("error".to_owned()),
             },
             row("small", Some(10), 9.0),
