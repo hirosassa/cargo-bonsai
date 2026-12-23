@@ -14,6 +14,7 @@ use crate::suggest::{self, Suggestions};
 use crate::symbols;
 use crate::timings::Timings;
 use crate::tree::Chain;
+use crate::unification;
 use crate::unused::{self, Unused};
 use crate::why_live;
 use crate::workspace::{Status, Workspace};
@@ -445,6 +446,25 @@ pub fn ablate_plan(plan: &Plan) -> Result<String, serde_json::Error> {
     to_string(&ablate_plan_report(plan))
 }
 
+/// A feature that another workspace member also switches on, so a build of the whole
+/// workspace keeps it however this package is edited.
+#[derive(Serialize)]
+struct KeptOn {
+    feature: String,
+    /// What enables it from another package, e.g. `consumer feature "fast"`.
+    by: Vec<String>,
+}
+
+fn kept_on_list(kept_on: &[unification::KeptOn]) -> Vec<KeptOn> {
+    kept_on
+        .iter()
+        .map(|k| KeptOn {
+            feature: k.feature.clone(),
+            by: k.by.clone(),
+        })
+        .collect()
+}
+
 #[derive(Serialize)]
 struct CrateBytes {
     #[serde(rename = "crate")]
@@ -472,6 +492,9 @@ struct Ablate {
     package: String,
     baseline_bytes: Option<u64>,
     rows: Vec<AblateRow>,
+    /// Features other workspace members also switch on: a whole-workspace build saves less
+    /// than the rows say for these.
+    kept_on: Vec<KeptOn>,
 }
 
 fn ablate_report(result: &Ablation) -> Ablate {
@@ -512,6 +535,7 @@ fn ablate_report(result: &Ablation) -> Ablate {
                 out
             })
             .collect(),
+        kept_on: kept_on_list(&result.kept_on),
     }
 }
 
@@ -547,6 +571,8 @@ struct UnusedReport {
     baseline_bytes: Option<u64>,
     candidates: Vec<UnusedCandidate>,
     skipped: Skipped,
+    /// Features that built without and that other workspace members also switch on.
+    kept_on: Vec<KeptOn>,
     note: String,
 }
 
@@ -578,6 +604,7 @@ fn unused_report(result: &Unused) -> UnusedReport {
             required: result.required,
             no_effect: result.no_effect,
         },
+        kept_on: kept_on_list(&result.kept_on),
         note: unused::NOTES.join(" "),
     }
 }
@@ -608,13 +635,6 @@ struct Proposal {
     size_saved_bytes: Option<i64>,
     time_saved_seconds: f64,
     removed_crates: Vec<String>,
-}
-
-#[derive(Serialize)]
-struct KeptOn {
-    feature: String,
-    /// What enables it from another package, e.g. `consumer feature "fast"`.
-    by: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -679,14 +699,7 @@ fn suggest_report(result: &Suggestions) -> SuggestReport {
                 removed_crates: p.delta.removed_crates.clone(),
             })
             .collect(),
-        kept_on: result
-            .kept_on
-            .iter()
-            .map(|k| KeptOn {
-                feature: k.feature.clone(),
-                by: k.by.clone(),
-            })
-            .collect(),
+        kept_on: kept_on_list(&result.kept_on),
         not_proposed: NotProposed {
             other_package: result.other_package,
             untraced: result.untraced,
@@ -947,7 +960,7 @@ mod tests {
     #[test]
     fn suggestions_list_what_keeps_a_feature_on_in_the_workspace() {
         let mut result = sample_suggestions();
-        result.kept_on = vec![crate::suggest::KeptOn {
+        result.kept_on = vec![crate::unification::KeptOn {
             feature: "tls".to_owned(),
             by: vec!["consumer feature \"fast\"".to_owned()],
         }];
@@ -958,6 +971,33 @@ mod tests {
             value["kept_on"],
             json!([{"feature": "tls", "by": ["consumer feature \"fast\""]}])
         );
+    }
+
+    #[test]
+    fn ablate_and_unused_list_what_keeps_a_feature_on_in_the_workspace() {
+        let kept = vec![unification::KeptOn {
+            feature: "tls".to_owned(),
+            by: vec!["consumer feature \"fast\"".to_owned()],
+        }];
+        let expected = json!([{"feature": "tls", "by": ["consumer feature \"fast\""]}]);
+        let mut used = sample_unused();
+        assert_eq!(
+            serde_json::from_str::<Value>(&unused(&used).unwrap()).unwrap()["kept_on"],
+            json!([])
+        );
+        used.kept_on = kept.clone();
+        let ablation = Ablation {
+            package: "app".to_owned(),
+            baseline_bytes: None,
+            rows: Vec::new(),
+            kept_on: kept,
+        };
+
+        let from_unused: Value = serde_json::from_str(&unused(&used).unwrap()).unwrap();
+        let from_ablate: Value = serde_json::from_str(&ablate(&ablation).unwrap()).unwrap();
+
+        assert_eq!(from_unused["kept_on"], expected);
+        assert_eq!(from_ablate["kept_on"], expected);
     }
 
     fn sample_unused() -> crate::unused::Unused {
@@ -993,6 +1033,7 @@ mod tests {
             ],
             required: 2,
             no_effect: 1,
+            kept_on: Vec::new(),
         }
     }
 

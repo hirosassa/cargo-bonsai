@@ -16,6 +16,7 @@ use crate::cargo_messages::BuiltUnit;
 use crate::cargo_metadata::{self, FeatureMap};
 use crate::symbols;
 use crate::timings::{self, Timings};
+use crate::unification::{self, KeptOn};
 use crate::workspace::{Member, Status, Workspace};
 
 #[derive(Debug, thiserror::Error)]
@@ -38,6 +39,8 @@ pub enum Error {
     Timings(#[from] timings::ParseError),
     #[error(transparent)]
     Symbols(#[from] symbols::Error),
+    #[error(transparent)]
+    Unification(#[from] unification::Error),
     #[error("a size difference does not fit in 64 bits")]
     Overflow,
 }
@@ -332,6 +335,9 @@ pub struct Ablation {
     pub baseline_bytes: Option<u64>,
     /// Rows by size saved, largest first; failed builds last.
     pub rows: Vec<Row>,
+    /// Features another workspace member also switches on. Each row is measured with only
+    /// this package built, so for these a whole-workspace build saves less than the row says.
+    pub kept_on: Vec<KeptOn>,
 }
 
 type UnitKey<'a> = (&'a str, &'a str, &'a [String]);
@@ -475,6 +481,12 @@ fn first_line(error: &BuildError) -> String {
 /// Fails when the baseline cannot be built or measured, or the features cannot be worked out.
 pub fn run(options: &AblateOptions, progress: &mut dyn FnMut(&str)) -> Result<Ablation, Error> {
     let prepared = prepare(options)?;
+    // Before the builds: a failure here should not cost a full ablation.
+    let kept_on = unification::find(
+        &prepared.package,
+        &prepared.baseline,
+        prepared.variants.iter().map(|v| v.feature.as_str()),
+    )?;
     let target_dir = tempfile::tempdir()?;
     let bin = options.bin.as_deref();
     let build_in = |dir: &Path, selection: &BuildSelection| {
@@ -528,6 +540,7 @@ pub fn run(options: &AblateOptions, progress: &mut dyn FnMut(&str)) -> Result<Ab
         package: prepared.package,
         baseline_bytes: baseline.binary_bytes,
         rows,
+        kept_on,
     })
 }
 

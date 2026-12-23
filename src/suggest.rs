@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 
 use crate::ablate::Delta;
 use crate::cargo_metadata::FeatureMap;
-use crate::tree::{self, EnablerGraph, Enablers, Node, NodeKind};
+use crate::tree::{Enablers, NodeKind};
+use crate::unification::KeptOn;
 use crate::unused::Unused;
 
 /// Caveats for every list of suggestions, in text and JSON alike.
@@ -40,16 +41,6 @@ pub struct Proposal {
     pub delta: Delta,
 }
 
-/// A candidate that another package of the workspace also switches on. Editing this
-/// package's manifest turns it off for this package's own build only: a build of the whole
-/// workspace unifies the features and keeps it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeptOn {
-    pub feature: String,
-    /// What enables it from outside this package, e.g. `consumer feature "fast"`.
-    pub by: Vec<String>,
-}
-
 #[derive(Debug, PartialEq)]
 pub struct Suggestions {
     pub package: String,
@@ -73,40 +64,6 @@ pub struct Suggestions {
 enum Blocked {
     OtherPackage,
     Untraced,
-}
-
-fn describe(node: &Node) -> String {
-    match &node.kind {
-        NodeKind::Package => node.package_name.clone(),
-        NodeKind::Feature { name } => format!("{} feature \"{name}\"", node.package_name),
-    }
-}
-
-/// The `features` of `krate` that packages other than `krate` enable, read from the
-/// workspace-wide `cargo tree --invert` graph (cargo's own resolution; nothing is
-/// re-derived). A feature that the graph does not list is left out.
-#[must_use]
-pub fn kept_on<'a>(
-    graph: &EnablerGraph,
-    krate: &str,
-    features: impl IntoIterator<Item = &'a str>,
-) -> Vec<KeptOn> {
-    features
-        .into_iter()
-        .filter_map(|feature| {
-            let found = tree::enablers(graph, krate, feature).ok()?;
-            let by: Vec<String> = found
-                .nodes
-                .iter()
-                .filter(|node| node.package_name != krate)
-                .map(describe)
-                .collect();
-            (!by.is_empty()).then(|| KeptOn {
-                feature: feature.to_owned(),
-                by,
-            })
-        })
-        .collect()
 }
 
 /// The crate name in a `name vX.Y.Z` package label.
@@ -173,9 +130,14 @@ pub fn suggest(
     unused: Unused,
     enablers: &BTreeMap<String, Option<Enablers>>,
     features: &FeatureMap,
-    kept_on: Vec<KeptOn>,
 ) -> Suggestions {
     let krate = crate_name(&unused.package).to_owned();
+    let kept_on = unused
+        .kept_on
+        .iter()
+        .filter(|k| unused.candidates.iter().any(|c| c.feature == k.feature))
+        .cloned()
+        .collect();
     let mut proposals = Vec::new();
     let mut other_package: usize = 0;
     let mut untraced: usize = 0;
@@ -233,6 +195,7 @@ mod tests {
             candidates,
             required: 3,
             no_effect: 4,
+            kept_on: Vec::new(),
         }
     }
 
@@ -265,12 +228,7 @@ mod tests {
         );
         let features = table(&[("default", &["std", "tls"]), ("tls", &[]), ("std", &[])]);
 
-        let result = suggest(
-            unused_of(vec![candidate("tls", 100)]),
-            &found,
-            &features,
-            Vec::new(),
-        );
+        let result = suggest(unused_of(vec![candidate("tls", 100)]), &found, &features);
 
         assert_eq!(
             result.proposals.first().map(|p| p.changes.clone()),
@@ -290,12 +248,7 @@ mod tests {
         );
         let features = table(&[("compress", &["dep:zstd", "other"]), ("zstd", &[])]);
 
-        let result = suggest(
-            unused_of(vec![candidate("zstd", 5)]),
-            &found,
-            &features,
-            Vec::new(),
-        );
+        let result = suggest(unused_of(vec![candidate("zstd", 5)]), &found, &features);
 
         assert_eq!(
             result.proposals.first().map(|p| p.changes.clone()),
@@ -315,12 +268,7 @@ mod tests {
         );
         let features = table(&[("a", &["x"]), ("b", &["x", "y"]), ("x", &[])]);
 
-        let result = suggest(
-            unused_of(vec![candidate("x", 5)]),
-            &found,
-            &features,
-            Vec::new(),
-        );
+        let result = suggest(unused_of(vec![candidate("x", 5)]), &found, &features);
 
         let owners: Vec<String> = result.proposals[0]
             .changes
@@ -344,7 +292,6 @@ mod tests {
             unused_of(vec![candidate("extra", 5)]),
             &found,
             &table(&[("extra", &[])]),
-            Vec::new(),
         );
 
         assert_eq!(
@@ -366,7 +313,6 @@ mod tests {
             unused_of(vec![candidate("default", 5)]),
             &found,
             &table(&[("default", &["std"])]),
-            Vec::new(),
         );
 
         assert_eq!(result.proposals[0].changes, vec![Change::NoDefaultFeatures]);
@@ -383,7 +329,6 @@ mod tests {
             unused_of(vec![candidate("tls", 5)]),
             &found,
             &table(&[("tls", &[])]),
-            Vec::new(),
         );
 
         assert_eq!(result.proposals, []);
@@ -391,69 +336,11 @@ mod tests {
         assert_eq!(result.untraced, 0);
     }
 
-    /// `cargo tree --workspace -e features --invert app` where `consumer` also switches
-    /// `extra` on through its own feature `fast`.
-    const WORKSPACE_TREE: &str = "0app v0.1.0 (/p/app)\n\
-        1consumer v0.1.0 (/p/consumer)\n\
-        2consumer feature \"fast\"\n\
-        1app feature \"default\" (command-line)\n\
-        1app feature \"extra\"\n\
-        2app feature \"default\" (command-line)\n\
-        2consumer feature \"fast\" (*)\n\
-        1app feature \"std\"\n\
-        2app feature \"default\" (command-line)\n";
-
-    #[test]
-    fn a_feature_another_package_also_enables_is_named_with_its_enabler() {
-        let graph = tree::parse(WORKSPACE_TREE).unwrap();
-
-        let kept = kept_on(&graph, "app", ["extra", "std"]);
-
-        assert_eq!(
-            kept,
-            vec![KeptOn {
-                feature: "extra".to_owned(),
-                by: vec!["consumer feature \"fast\"".to_owned()],
-            }]
-        );
-    }
-
-    #[test]
-    fn a_package_that_declares_the_feature_on_its_dependency_is_named_by_its_package() {
-        let graph = tree::parse(
-            "0app v0.1.0 (/p/app)\n\
-             1app feature \"extra\"\n\
-             2consumer v0.1.0 (/p/consumer)\n\
-             3consumer feature \"default\" (command-line)\n",
-        )
-        .unwrap();
-
-        let kept = kept_on(&graph, "app", ["extra"]);
-
-        assert_eq!(
-            kept.first().map(|k| k.by.clone()),
-            Some(vec!["consumer".to_owned()])
-        );
-    }
-
-    #[test]
-    fn a_feature_missing_from_the_workspace_tree_is_not_reported() {
-        let graph =
-            tree::parse("0app v0.1.0 (/p/app)\n1app feature \"std\" (command-line)\n").unwrap();
-
-        assert_eq!(kept_on(&graph, "app", ["extra"]), Vec::new());
-    }
-
     #[test]
     fn a_feature_missing_from_the_tree_or_the_table_is_untraced() {
         let found = BTreeMap::from([("gone".to_owned(), None)]);
 
-        let none = suggest(
-            unused_of(vec![candidate("gone", 5)]),
-            &found,
-            &table(&[]),
-            Vec::new(),
-        );
+        let none = suggest(unused_of(vec![candidate("gone", 5)]), &found, &table(&[]));
         let unlisted = suggest(
             unused_of(vec![candidate("tls", 5)]),
             &enablers_in(
@@ -461,7 +348,6 @@ mod tests {
                 "tls",
             ),
             &table(&[("odd", &["tls/extra"])]),
-            Vec::new(),
         );
 
         assert_eq!(none.untraced, 1);
@@ -480,7 +366,6 @@ mod tests {
             unused_of(vec![candidate("a", 90), candidate("b", 10)]),
             &found,
             &table(&[("a", &[]), ("b", &[])]),
-            Vec::new(),
         );
 
         let order: Vec<(&str, Option<i64>)> = result

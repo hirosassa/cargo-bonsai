@@ -363,22 +363,7 @@ fn suggest_for(
             )
         })
         .collect();
-    // `-p` hides the other members, which can keep a feature on in a workspace build.
-    let workspace_graph = tree::parse(&cargo_tree::run_workspace(
-        &features.package,
-        &tree_options,
-    )?)?;
-    let kept_on = suggest::kept_on(
-        &workspace_graph,
-        &features.package,
-        unused.candidates.iter().map(|c| c.feature.as_str()),
-    );
-    Ok(suggest::suggest(
-        unused,
-        &enablers,
-        &features.features,
-        kept_on,
-    ))
+    Ok(suggest::suggest(unused, &enablers, &features.features))
 }
 
 fn run_diff(

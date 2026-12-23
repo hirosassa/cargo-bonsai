@@ -10,6 +10,7 @@ use crate::suggest::{self, Change, Suggestions};
 use crate::symbols;
 use crate::timings::{Timings, Unit};
 use crate::tree::Chain;
+use crate::unification::KeptOn;
 use crate::unused::{self, Unused};
 use crate::why_live;
 use crate::workspace::{Status, Workspace};
@@ -243,6 +244,25 @@ pub fn suggest_workspace(workspace: &Workspace<Suggestions>) -> String {
     per_member(workspace, suggest)
 }
 
+/// The features other workspace members also switch on, or nothing when there are none.
+/// A build of one package (`-p`) never sees those members, so its numbers do not include them.
+fn kept_on_section(kept_on: &[KeptOn]) -> String {
+    if kept_on.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "Also switched on by other workspace members, so a build of the whole workspace keeps these on (the numbers above are for this package alone):\n",
+    );
+    for kept in kept_on {
+        out.push_str("  ");
+        out.push_str(&kept.feature);
+        out.push_str(": ");
+        out.push_str(&kept.by.join(", "));
+        out.push('\n');
+    }
+    out
+}
+
 /// Renders what each feature costs, the one that saves the most size first.
 #[must_use]
 pub fn ablate(result: &Ablation) -> String {
@@ -323,6 +343,7 @@ pub fn ablate(result: &Ablation) -> String {
     out.push_str(&baseline);
     out.push_str("; `removed with` lists the features that had to go as well.\n");
     out.push_str("Times are wall-clock from a single measurement: treat them as a rough guide.\n");
+    out.push_str(&kept_on_section(&result.kept_on));
     out
 }
 
@@ -416,6 +437,7 @@ pub fn unused(result: &Unused) -> String {
         out.push_str(&skipped.join("; "));
         out.push_str(".\n");
     }
+    out.push_str(&kept_on_section(&result.kept_on));
     for note in unused::NOTES {
         out.push_str(note);
         out.push('\n');
@@ -476,18 +498,7 @@ pub fn suggest(result: &Suggestions) -> String {
             out.push_str(&change_line(change));
         }
     }
-    if !result.kept_on.is_empty() {
-        out.push_str(
-            "Also switched on by other workspace members, so a build of the whole workspace keeps these on:\n",
-        );
-        for kept in &result.kept_on {
-            out.push_str("  ");
-            out.push_str(&kept.feature);
-            out.push_str(": ");
-            out.push_str(&kept.by.join(", "));
-            out.push('\n');
-        }
-    }
+    out.push_str(&kept_on_section(&result.kept_on));
     let mut skipped = Vec::new();
     if result.other_package > 0 {
         skipped.push(format!(
@@ -937,7 +948,7 @@ mod tests {
     #[test]
     fn suggestions_name_what_keeps_a_feature_on_in_the_workspace() {
         let mut result = sample_suggestions();
-        result.kept_on = vec![crate::suggest::KeptOn {
+        result.kept_on = vec![crate::unification::KeptOn {
             feature: "tls".to_owned(),
             by: vec!["consumer feature \"fast\"".to_owned()],
         }];
@@ -949,6 +960,42 @@ mod tests {
                 && out.contains("  tls: consumer feature \"fast\"\n"),
             "{out}"
         );
+    }
+
+    fn kept() -> Vec<KeptOn> {
+        vec![KeptOn {
+            feature: "tls".to_owned(),
+            by: vec!["consumer feature \"fast\"".to_owned()],
+        }]
+    }
+
+    #[test]
+    fn unused_says_that_another_member_keeps_a_feature_on() {
+        let mut result = sample_unused();
+        assert!(!unused(&result).contains("other workspace members"));
+        result.kept_on = kept();
+
+        let out = unused(&result);
+
+        assert!(out.contains("  tls: consumer feature \"fast\"\n"), "{out}");
+        assert!(
+            out.contains("numbers above are for this package alone"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn ablate_says_that_another_member_keeps_a_feature_on() {
+        let result = Ablation {
+            package: "app".to_owned(),
+            baseline_bytes: None,
+            rows: Vec::new(),
+            kept_on: kept(),
+        };
+
+        let out = ablate(&result);
+
+        assert!(out.contains("  tls: consumer feature \"fast\"\n"), "{out}");
     }
 
     fn sample_unused() -> crate::unused::Unused {
@@ -984,6 +1031,7 @@ mod tests {
             ],
             required: 2,
             no_effect: 1,
+            kept_on: Vec::new(),
         }
     }
 
