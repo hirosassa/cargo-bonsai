@@ -10,7 +10,7 @@ use crate::breakdown::Breakdown;
 use crate::cost::Cost;
 use crate::detail::Detail;
 use crate::diff::{self, Diff, Kind, Verdict};
-use crate::duplicates::{self, Duplicates, Unify};
+use crate::duplicates::{self, Duplicates, Saving, Unify};
 use crate::suggest::{self, Suggestions};
 use crate::symbols;
 use crate::timings::Timings;
@@ -627,6 +627,27 @@ struct DuplicateVersion {
     path: Vec<String>,
     /// `target` (the highest version), `compatible` or `needs_bump`.
     unify: &'static str,
+    /// Only with `--time`: compile time of this version alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_seconds: Option<f64>,
+    /// Only with `--time`, and not for the target: what dropping this version saves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saving: Option<DuplicateSaving>,
+}
+
+#[derive(Serialize)]
+struct DuplicateSaving {
+    seconds: f64,
+    crates: usize,
+}
+
+impl From<Saving> for DuplicateSaving {
+    fn from(saving: Saving) -> Self {
+        Self {
+            seconds: rounded(saving.seconds),
+            crates: saving.crates,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -636,6 +657,9 @@ struct DuplicateCrate {
     versions: Vec<DuplicateVersion>,
     /// Packages that disappear if every version moves onto the highest one.
     extra_versions: usize,
+    /// Only with `--time`: what unifying this crate saves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saving: Option<DuplicateSaving>,
 }
 
 #[derive(Serialize)]
@@ -643,8 +667,19 @@ struct DuplicatesOutput {
     duplicate_crates: usize,
     extra_versions: usize,
     crates: Vec<DuplicateCrate>,
+    /// Only with `--time`: what unifying every crate saves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saving: Option<DuplicateSaving>,
     omitted_crates: usize,
     notes: Vec<&'static str>,
+}
+
+fn notes(result: &Duplicates) -> Vec<&'static str> {
+    let mut notes = vec![duplicates::SIZE_NOTE];
+    if result.saving.is_some() {
+        notes.push(duplicates::TIME_NOTE);
+    }
+    notes
 }
 
 /// Several versions of one crate, who pulls each in, and how far they can be unified.
@@ -674,13 +709,17 @@ pub fn duplicate_versions(result: &Duplicates, top: usize) -> Result<String, ser
                             Unify::Compatible => "compatible",
                             Unify::NeedsBump => "needs_bump",
                         },
+                        time_seconds: v.time.map(|t| rounded(t.seconds)),
+                        saving: v.time.and_then(|t| t.saving).map(Into::into),
                     })
                     .collect(),
                 extra_versions: c.extra_versions(),
+                saving: c.saving.map(Into::into),
             })
             .collect(),
+        saving: result.saving.map(Into::into),
         omitted_crates: result.crates.len().saturating_sub(top),
-        notes: vec![duplicates::SIZE_NOTE],
+        notes: notes(result),
     })
 }
 
@@ -1410,6 +1449,31 @@ mod tests {
                 "omitted_crates": 1,
                 "notes": [crate::duplicates::SIZE_NOTE]
             })
+        );
+    }
+
+    #[test]
+    fn duplicate_versions_with_time_adds_seconds_and_savings_only_then() {
+        let graph =
+            crate::dep_graph::parse("0app v0.1.0\n1a v1.0.0\n2x v1.0.0\n1b v1.0.0\n2x v2.0.0\n")
+                .unwrap();
+        let mut found = crate::duplicates::find(&graph);
+        found.add_times(&graph, |p| if p.name == "x" { 0.12349 } else { 1.0 });
+
+        let value = parsed(&duplicate_versions(&found, 5).unwrap());
+
+        let x = &value["crates"][0];
+        assert_eq!(x["saving"], json!({"seconds": 0.123, "crates": 1}));
+        assert_eq!(x["versions"][0]["time_seconds"], 0.123);
+        assert_eq!(
+            x["versions"][0]["saving"],
+            json!({"seconds": 0.123, "crates": 1})
+        );
+        assert!(x["versions"][1].get("saving").is_none());
+        assert_eq!(value["saving"], json!({"seconds": 0.123, "crates": 1}));
+        assert_eq!(
+            value["notes"],
+            json!([crate::duplicates::SIZE_NOTE, crate::duplicates::TIME_NOTE])
         );
     }
 

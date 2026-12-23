@@ -53,6 +53,31 @@ pub fn run(options: &TimeOptions) -> Result<String, BuildError> {
     Ok(build(target_dir.path(), options, false, None, false)?.timings_html)
 }
 
+/// [`run`] for every member of the workspace instead of the selected packages.
+///
+/// # Errors
+/// Fails like [`run`].
+pub fn run_workspace(options: &TimeOptions) -> Result<String, BuildError> {
+    let target_dir = tempfile::tempdir()?;
+    let mut selection = options.build.clone();
+    selection.package.clear();
+    let mut args = vec!["build", "--timings", "--color", "never", "--workspace"];
+    if options.release {
+        args.push("--release");
+    }
+    let jobs = options.jobs.map(|jobs| jobs.to_string());
+    if let Some(jobs) = &jobs {
+        args.extend(["--jobs", jobs]);
+    }
+    clean_build(target_dir.path(), &selection, args, "cargo build")?;
+    Ok(fs::read_to_string(
+        target_dir
+            .path()
+            .join("cargo-timings")
+            .join("cargo-timing.html"),
+    )?)
+}
+
 /// Like [`run`], but also keeps the built binary so its symbols can be sized. `bin` picks
 /// the binary when the selected packages have several.
 ///

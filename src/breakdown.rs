@@ -98,6 +98,15 @@ fn units_by_package(timings: &Timings) -> BTreeMap<(&str, &str), PackageUnits<'_
     by_package
 }
 
+/// Compile time of every package the build compiled, by name and version.
+#[must_use]
+pub fn seconds_by_package(timings: &Timings) -> BTreeMap<(String, String), f64> {
+    units_by_package(timings)
+        .into_iter()
+        .map(|((name, version), units)| ((name.to_owned(), version.to_owned()), units.seconds))
+        .collect()
+}
+
 /// `breakdown_with_lib_names` for packages whose library is named after the package.
 ///
 /// # Errors
@@ -206,6 +215,23 @@ mod tests {
 
     fn timings_of(units: &[String]) -> Timings {
         test_support::timings_of(&units.join(","))
+    }
+
+    #[test]
+    fn seconds_are_summed_per_name_and_version() {
+        let timings = test_support::timings_of(&format!(
+            "{},{}",
+            unit(0, "dep", "", 1.5),
+            unit(1, "dep", "", 2.0)
+        ));
+
+        let seconds = seconds_by_package(&timings);
+
+        assert_eq!(
+            seconds.get(&("dep".to_owned(), "1.0.0".to_owned())),
+            Some(&3.5)
+        );
+        assert_eq!(seconds.len(), 1);
     }
 
     #[test]

@@ -194,3 +194,127 @@ fn workspace_and_package_cannot_be_combined() {
 
     assert!(!out.status.success());
 }
+
+#[test]
+fn time_adds_compile_times_and_the_saving_of_dropping_the_old_version() {
+    let dir = two_leaf_versions("0.2.0");
+
+    let out = success_stdout(&versions(
+        &dir.path().join("app/Cargo.toml"),
+        &["--time", "--jobs", "1"],
+    ));
+
+    assert!(
+        out.contains("leaf: 2 versions, unifying saves about "),
+        "{out}"
+    );
+    assert!(
+        out.contains("dropping it saves about ") && out.contains("1 packages"),
+        "{out}"
+    );
+    // The highest version stays, so it has a time but no saving.
+    let target = out
+        .lines()
+        .skip_while(|l| !l.contains("leaf v0.2.0"))
+        .nth(3);
+    assert!(
+        target.is_some_and(|l| l.starts_with("    compile time: ") && !l.contains("dropping")),
+        "{out}"
+    );
+    assert!(out.contains("wall-clock sums"), "{out}");
+}
+
+#[test]
+fn json_with_time_carries_the_savings_and_the_time_note() {
+    let dir = two_leaf_versions("0.2.0");
+
+    let out = bonsai()
+        .args([
+            "--json",
+            "versions",
+            "--time",
+            "--offline",
+            "--manifest-path",
+        ])
+        .arg(dir.path().join("app/Cargo.toml"))
+        .output()
+        .unwrap();
+
+    let value: serde_json::Value = serde_json::from_str(&success_stdout(&out)).unwrap();
+    assert_eq!(value["saving"]["crates"], 1);
+    assert!(value["saving"]["seconds"].as_f64().unwrap() >= 0.0);
+    let versions = &value["crates"][0]["versions"];
+    assert_eq!(versions[0]["saving"]["crates"], 1);
+    assert!(versions[0]["time_seconds"].is_number());
+    assert!(versions[1].get("saving").is_none());
+    assert_eq!(value["notes"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn time_with_workspace_builds_every_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    krate(root, "leaf_old", "leaf", "0.1.0", &[]);
+    krate(root, "leaf_new", "leaf", "0.2.0", &[]);
+    let ws = root.join("ws");
+    krate(
+        &ws,
+        "m1",
+        "m1",
+        "0.1.0",
+        &["leaf = { path = \"../../leaf_old\" }"],
+    );
+    krate(
+        &ws,
+        "m2",
+        "m2",
+        "0.1.0",
+        &["leaf = { path = \"../../leaf_new\" }"],
+    );
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"m1\", \"m2\"]\n",
+    );
+
+    let out = success_stdout(&versions(
+        &ws.join("Cargo.toml"),
+        &["--workspace", "--time"],
+    ));
+
+    assert!(
+        out.contains("leaf: 2 versions, unifying saves about "),
+        "{out}"
+    );
+    assert!(out.contains("compile time: "), "{out}");
+}
+
+#[test]
+fn time_without_duplicates_does_not_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    krate(root, "leaf", "leaf", "0.1.0", &[]);
+    krate(
+        root,
+        "app",
+        "app",
+        "0.1.0",
+        &["leaf = { path = \"../leaf\" }"],
+    );
+    // A source error would fail a build, so success shows that none was run.
+    write(&root.join("app/src/lib.rs"), "this is not rust");
+
+    let out = success_stdout(&versions(&root.join("app/Cargo.toml"), &["--time"]));
+
+    assert_eq!(out, "No crate is built in more than one version.\n");
+}
+
+#[test]
+fn release_and_jobs_need_time() {
+    let dir = two_leaf_versions("0.2.0");
+
+    let release = versions(&dir.path().join("app/Cargo.toml"), &["--release"]);
+    let jobs = versions(&dir.path().join("app/Cargo.toml"), &["--jobs", "2"]);
+
+    assert!(!release.status.success());
+    assert!(!jobs.status.success());
+}

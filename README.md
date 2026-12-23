@@ -289,7 +289,7 @@ seconds value. Sizes are exact for the same toolchain and profile.
 ## `versions`: which crates are built in several versions?
 
 `cargo tree -d` shows the duplicates; `versions` also says how far each could be unified.
-It only runs `cargo tree`, so nothing is built and it takes a moment:
+By default it only runs `cargo tree`, so nothing is built and it takes a moment:
 
 ```sh
 cargo bonsai versions                    # the selected package(s), like cargo's own default
@@ -310,12 +310,36 @@ For each crate with several versions (the most versions first, `--top` many) it 
   does not show.
 
 The summary line counts the packages that would disappear if every crate were unified.
-That is a count of packages, not of time: nothing is built, so no times are shown.
+
+### `--time`: what unifying would save
+
+```sh
+cargo bonsai versions --time             # one clean build (--release and -j work as in `time`)
+cargo bonsai versions --workspace --time # builds every member
+```
+
+Adds a clean `cargo build --timings`, so it takes a build's time (and is skipped when
+nothing is duplicated). Each version shows its own compile time and, except for the highest
+version (which stays), **what dropping it saves**: its own time plus that of every package
+only it keeps alive, and how many packages that is. A package another version or crate
+also needs is not counted. Per crate and overall, the versions that go together are
+worked out together, so what two old versions share is counted once; crates are then listed
+biggest saving first. Read it as a guide:
+
+- Times are wall-clock sums of one build, and units compile in parallel, so the build gets
+  shorter by less than the sum.
+- The saving does not subtract packages the highest version may need that the old one did
+  not (a newer release can bring new dependencies), and only a manifest change can tell
+  whether a bump is possible at all.
+- Two packages with the same name and version but different sources (a `[patch]`) share
+  one time, as everywhere else in `cargo-bonsai`.
 
 `report` leaves these crates *not attributed* in its size table (symbols carry no version),
 so **`versions` gives no size per version either**, and says so in its output. `--json`
 has the same data (`crates[].versions[]` with `parents`, `path` and
-`unify`: `target`, `compatible` or `needs_bump`) plus a `notes` entry about sizes. This
+`unify`: `target`, `compatible` or `needs_bump`) plus `notes`. With `--time`, `time_seconds`
+and `saving: {seconds, crates}` appear on each version (no `saving` on the target), `saving`
+on each crate and overall, and `notes` gains the caveat above. This
 is not `report --duplicates`, which is about generic functions instantiated several times.
 
 Dev-dependencies are left out, as in a normal build. Two packages with the same name and
