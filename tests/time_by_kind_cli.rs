@@ -173,3 +173,88 @@ fn an_unreadable_manifest_fails_before_any_build() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("cargo metadata"));
 }
+
+/// `derive_it` (a proc-macro) uses `hostonly` and `shared`; `app` uses `derive_it` and `shared`.
+fn host_project(root: &Path) {
+    for name in ["hostonly", "shared"] {
+        write(
+            &root.join(name).join("Cargo.toml"),
+            &manifest(name, "0.3.0", ""),
+        );
+        write(&root.join(name).join("src/lib.rs"), "pub fn f() {}\n");
+    }
+    write(
+        &root.join("derive_it/Cargo.toml"),
+        &manifest(
+            "derive_it",
+            "0.2.0",
+            "\n[lib]\nproc-macro = true\n\n[dependencies]\nhostonly = { path = \"../hostonly\" }\nshared = { path = \"../shared\" }\n",
+        ),
+    );
+    write(
+        &root.join("derive_it/src/lib.rs"),
+        "extern crate proc_macro;\nuse proc_macro::TokenStream;\n\
+         #[proc_macro]\npub fn nothing(_: TokenStream) -> TokenStream {\n    hostonly::f();\n    shared::f();\n    TokenStream::new()\n}\n",
+    );
+    write(
+        &root.join("app/Cargo.toml"),
+        &manifest(
+            "app",
+            "0.1.0",
+            "\n[dependencies]\nderive_it = { path = \"../derive_it\" }\nshared = { path = \"../shared\" }\n",
+        ),
+    );
+    write(
+        &root.join("app/src/lib.rs"),
+        "derive_it::nothing!();\npub fn g() { shared::f() }\n",
+    );
+}
+
+#[test]
+fn host_deps_separates_host_only_libraries_and_lists_the_shared_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    host_project(dir.path());
+    let manifest_path = dir.path().join("app/Cargo.toml");
+
+    let out = bonsai()
+        .args(["time", "--by", "kind", "--host-deps", "--manifest-path"])
+        .arg(&manifest_path)
+        .output()
+        .unwrap();
+    let plain = bonsai()
+        .args(["time", "--by", "kind", "--manifest-path"])
+        .arg(&manifest_path)
+        .output()
+        .unwrap();
+
+    let stdout = success_stdout(&out);
+    let row = |label: &str| {
+        stdout
+            .lines()
+            .find(|l| l.starts_with(label))
+            .unwrap_or_else(|| panic!("no `{label}` row in:\n{stdout}"))
+            .to_owned()
+    };
+    assert!(row("host dependency").contains("  1  "), "{stdout}");
+    // app and the shared library stay normal compiles.
+    assert!(row("compile ").contains("  2  "), "{stdout}");
+    let (_, shared) = stdout.split_once("shared with the host side").unwrap();
+    assert!(shared.contains("shared v0.3.0"), "{stdout}");
+    assert!(!shared.contains("hostonly"), "{stdout}");
+    let plain = success_stdout(&plain);
+    assert!(!plain.contains("host dependency"), "{plain}");
+    assert!(
+        plain
+            .lines()
+            .any(|l| l.starts_with("compile ") && l.contains("  3  ")),
+        "{plain}"
+    );
+}
+
+#[test]
+fn host_deps_needs_by_kind() {
+    let out = bonsai().args(["time", "--host-deps"]).output().unwrap();
+
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--by"));
+}

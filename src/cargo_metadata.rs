@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use crate::cargo_args::{BuildSelection, CargoError, cargo, run_command};
+use crate::kinds::{HostEdge, HostGraph, HostSides, host_sides};
 
 /// Feature name -> what enabling it enables, as written in `Cargo.toml` (implicit features
 /// of optional dependencies included).
@@ -32,6 +33,8 @@ pub enum Error {
     SeveralPackages(String),
     #[error("`cargo metadata` listed no package")]
     NoPackage,
+    #[error("`cargo metadata` gave no dependency resolution")]
+    NoResolve,
     #[error("dependency features: {0}")]
     DependencyFeatures(String),
 }
@@ -267,6 +270,128 @@ pub fn proc_macros(build: &BuildSelection) -> Result<BTreeMap<(String, String), 
     parse_proc_macros(&metadata_json(build, true)?)
 }
 
+#[derive(Deserialize)]
+struct ResolvedPackage {
+    id: String,
+    name: String,
+    version: String,
+    #[serde(default)]
+    targets: Vec<Target>,
+}
+
+#[derive(Deserialize)]
+struct DepKind {
+    kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NodeDep {
+    pkg: String,
+    #[serde(default)]
+    dep_kinds: Vec<DepKind>,
+}
+
+#[derive(Deserialize)]
+struct Node {
+    id: String,
+    #[serde(default)]
+    deps: Vec<NodeDep>,
+}
+
+#[derive(Deserialize)]
+struct Resolve {
+    nodes: Vec<Node>,
+}
+
+#[derive(Deserialize)]
+struct Resolved {
+    packages: Vec<ResolvedPackage>,
+    resolve: Option<Resolve>,
+    #[serde(default)]
+    workspace_default_members: Vec<String>,
+    #[serde(default)]
+    workspace_members: Vec<String>,
+}
+
+/// Which libraries only proc-macros and build scripts need, and which they share with normal
+/// code, from cargo's own resolution. `selected` are the `-p` names; none means the workspace's
+/// default members. Dev-dependency edges are ignored.
+///
+/// # Errors
+/// Fails when the output is unreadable or has no resolution, or `selected` names no package.
+pub fn parse_host_sides(json: &str, selected: &[String]) -> Result<HostSides, Error> {
+    let metadata: Resolved = serde_json::from_str(json)?;
+    let resolve = metadata.resolve.ok_or(Error::NoResolve)?;
+    let mut graph = HostGraph::default();
+    let mut by_id: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    for package in &metadata.packages {
+        by_id.insert(&package.id, (&package.name, &package.version));
+        if package
+            .targets
+            .iter()
+            .any(|t| t.kind.iter().any(|k| k == "proc-macro"))
+        {
+            graph.proc_macros.insert(package.id.clone());
+        }
+    }
+    for node in resolve.nodes {
+        let edges = node
+            .deps
+            .into_iter()
+            .filter_map(|dep| {
+                // Older cargo lists no kinds: a plain dependency.
+                let normal =
+                    dep.dep_kinds.is_empty() || dep.dep_kinds.iter().any(|k| k.kind.is_none());
+                let build = dep
+                    .dep_kinds
+                    .iter()
+                    .any(|k| k.kind.as_deref() == Some("build"));
+                (normal || build).then_some(HostEdge {
+                    to: dep.pkg,
+                    normal,
+                    build,
+                })
+            })
+            .collect();
+        graph.edges.insert(node.id, edges);
+    }
+    graph.roots = if selected.is_empty() {
+        metadata.workspace_default_members.clone()
+    } else {
+        selected
+            .iter()
+            .map(|spec| {
+                let name = spec.split('@').next().unwrap_or(spec);
+                let named = |p: &&ResolvedPackage| p.name == name;
+                // A workspace member wins over a registry package of the same name.
+                metadata
+                    .packages
+                    .iter()
+                    .filter(named)
+                    .find(|p| metadata.workspace_members.contains(&p.id))
+                    .or_else(|| metadata.packages.iter().find(named))
+                    .map(|p| p.id.clone())
+                    .ok_or_else(|| Error::UnknownPackage(spec.clone()))
+            })
+            .collect::<Result<_, _>>()?
+    };
+    Ok(host_sides(&graph)
+        .into_iter()
+        .filter_map(|(id, side)| {
+            let (name, version) = by_id.get(id.as_str())?;
+            Some((((*name).to_owned(), (*version).to_owned()), side))
+        })
+        .collect())
+}
+
+/// [`parse_host_sides`] for the project of `build`.
+///
+/// # Errors
+/// Fails when cargo cannot be run or its output cannot be used.
+pub fn host_sides_of(build: &BuildSelection) -> Result<HostSides, Error> {
+    parse_host_sides(&metadata_json(build, true)?, &build.package)
+}
+
 /// Each package of `cargo metadata --no-deps` output (the workspace members) with the names
 /// of its binary targets.
 ///
@@ -330,6 +455,62 @@ mod tests {
         assert_eq!(flag("derive-pkg", "1.0.0"), Some(&true));
         assert_eq!(flag("plain", "0.3.1"), Some(&false));
         assert_eq!(flag("plain", "0.2.0"), Some(&false));
+    }
+
+    /// `app` -> `derive` (proc-macro) -> `syn`; `app` -> `lib` -> `shared`, `derive` -> `shared`;
+    /// `app` build-depends on `cc`, dev-depends on `testy`.
+    const HOST_JSON: &str = r#"{
+        "packages":[
+            {"id":"app","name":"app","version":"0.1.0","targets":[{"name":"app","kind":["lib"]}]},
+            {"id":"derive","name":"derive","version":"1.0.0","targets":[{"name":"derive","kind":["proc-macro"]}]},
+            {"id":"syn","name":"syn","version":"2.0.0","targets":[{"name":"syn","kind":["lib"]}]},
+            {"id":"lib","name":"lib","version":"1.0.0","targets":[{"name":"lib","kind":["lib"]}]},
+            {"id":"shared","name":"shared","version":"3.0.0","targets":[{"name":"shared","kind":["lib"]}]},
+            {"id":"cc","name":"cc","version":"1.0.0","targets":[{"name":"cc","kind":["lib"]}]},
+            {"id":"testy","name":"testy","version":"1.0.0","targets":[{"name":"testy","kind":["lib"]}]}
+        ],
+        "workspace_members":["app"],
+        "workspace_default_members":["app"],
+        "resolve":{"nodes":[
+            {"id":"app","deps":[
+                {"pkg":"derive","dep_kinds":[{"kind":null,"target":null}]},
+                {"pkg":"lib","dep_kinds":[{"kind":null,"target":null}]},
+                {"pkg":"cc","dep_kinds":[{"kind":"build","target":null}]},
+                {"pkg":"testy","dep_kinds":[{"kind":"dev","target":null}]}]},
+            {"id":"derive","deps":[
+                {"pkg":"syn","dep_kinds":[{"kind":null,"target":null}]},
+                {"pkg":"shared","dep_kinds":[{"kind":null,"target":null}]}]},
+            {"id":"lib","deps":[{"pkg":"shared","dep_kinds":[{"kind":null,"target":null}]}]},
+            {"id":"syn","deps":[]},{"id":"shared","deps":[]},{"id":"cc","deps":[]},{"id":"testy","deps":[]}
+        ]}
+    }"#;
+
+    #[test]
+    fn host_sides_come_from_cargos_resolution_with_dev_edges_ignored() {
+        let sides = parse_host_sides(HOST_JSON, &[]).unwrap();
+
+        let side = |name: &str, version: &str| sides.get(&(name.to_owned(), version.to_owned()));
+        assert_eq!(side("syn", "2.0.0"), Some(&crate::kinds::Side::HostOnly));
+        assert_eq!(side("cc", "1.0.0"), Some(&crate::kinds::Side::HostOnly));
+        assert_eq!(side("shared", "3.0.0"), Some(&crate::kinds::Side::Shared));
+        assert_eq!(side("lib", "1.0.0"), None);
+        assert_eq!(side("testy", "1.0.0"), None);
+    }
+
+    #[test]
+    fn selected_packages_are_the_roots_and_an_unknown_one_is_an_error() {
+        let only_lib = parse_host_sides(HOST_JSON, &["lib@1.0.0".to_owned()]).unwrap();
+        let err = parse_host_sides(HOST_JSON, &["nope".to_owned()]).unwrap_err();
+
+        assert!(only_lib.is_empty());
+        assert!(matches!(err, Error::UnknownPackage(name) if name == "nope"));
+    }
+
+    #[test]
+    fn metadata_without_a_resolution_is_an_error_for_host_sides() {
+        let err = parse_host_sides(r#"{"packages":[]}"#, &[]).unwrap_err();
+
+        assert!(matches!(err, Error::NoResolve));
     }
 
     #[test]

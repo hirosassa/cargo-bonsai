@@ -6,7 +6,7 @@ use crate::cost::Cost;
 use crate::detail::Detail;
 use crate::diff::{DependencyChange, Diff, Kind, Verdict, Violation};
 use crate::duplicates::{self, DuplicateCrate, Duplicates, Saving, Unify, VersionUse};
-use crate::kinds::{self, ByKind, KindTotal, Rebuilt, UnitKind};
+use crate::kinds::{self, ByKind, KindTotal, Rebuilt, SharedWithHost, UnitKind};
 use crate::lines::FileSizes;
 use crate::suggest::{self, Change, Suggestions};
 use crate::symbols;
@@ -143,6 +143,20 @@ fn rebuilt_rows(rebuilt: &[Rebuilt]) -> String {
     )
 }
 
+fn shared_with_host_rows(shared: &[SharedWithHost]) -> String {
+    if shared.is_empty() {
+        return String::new();
+    }
+    let rows: Vec<String> = shared
+        .iter()
+        .map(|s| format!("  {:>6.2}s  {} v{}\n", s.seconds, s.name, s.version))
+        .collect();
+    format!(
+        "\nshared with the host side (needed by proc-macros / build scripts and by normal code; counted as compile, not split):\n{}",
+        rows.concat()
+    )
+}
+
 /// Renders the build time split by what each unit is (compile, build script, proc-macro),
 /// the slowest build scripts and proc-macros, and how much of the critical path each kind holds.
 #[must_use]
@@ -172,7 +186,7 @@ pub fn time_by_kind(split: &ByKind<'_>) -> String {
         format!("build scripts and proc-macros on the critical path:\n{on_path}")
     };
     format!(
-        "{:<22}{:>6}  {:>9}  {:>6}\n{}{:<22}{:>6}  {:>8.2}s\n{}{}\ncritical path ({critical:.2}s of unit time; share of that):\n{}{on_path}{}\nbuild took {:.2}s; unit times are wall-clock sums and overlap, so they exceed it\n",
+        "{:<22}{:>6}  {:>9}  {:>6}\n{}{:<22}{:>6}  {:>8.2}s\n{}{}\ncritical path ({critical:.2}s of unit time; share of that):\n{}{on_path}{}{}\nbuild took {:.2}s; unit times are wall-clock sums and overlap, so they exceed it\n",
         "kind",
         "units",
         "seconds",
@@ -185,6 +199,7 @@ pub fn time_by_kind(split: &ByKind<'_>) -> String {
         slowest_rows("slowest proc-macros", &macros),
         kind_rows(&split.critical_totals, critical),
         rebuilt_rows(&split.rebuilt),
+        shared_with_host_rows(&split.shared_with_host),
         split.build_seconds,
     )
 }
@@ -1171,6 +1186,52 @@ build took 4.00s; unit times are wall-clock sums and overlap, so they exceed it
             "{with}"
         );
         assert!(!without.contains("built more than once"), "{without}");
+    }
+
+    fn host_sample() -> (
+        Timings,
+        crate::kinds::ProcMacroFlags,
+        crate::kinds::HostSides,
+    ) {
+        use crate::kinds::Side;
+        let timings = timings_of(
+            r#"
+        {"i":0,"name":"syn","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":2.0,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null},
+        {"i":1,"name":"both","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":1.0,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null}
+    "#,
+        );
+        let flags = [("syn", false), ("both", false)]
+            .into_iter()
+            .map(|(n, p)| ((n.to_owned(), "1.0.0".to_owned()), p))
+            .collect();
+        let sides = [("syn", Side::HostOnly), ("both", Side::Shared)]
+            .into_iter()
+            .map(|(n, s)| ((n.to_owned(), "1.0.0".to_owned()), s))
+            .collect();
+        (timings, flags, sides)
+    }
+
+    #[test]
+    fn time_by_kind_with_host_sides_adds_a_row_and_lists_shared_libraries() {
+        let (timings, flags, sides) = host_sample();
+
+        let with = time_by_kind(&kinds::by_kind_with_sides(&timings, &flags, &sides, 5));
+        let without = time_by_kind(&kinds::by_kind(&timings, &flags, 5));
+
+        assert!(
+            with.contains("host dependency            1      2.00s   66.7%\n"),
+            "{with}"
+        );
+        assert!(
+            with.contains("compile                    1      1.00s   33.3%\n"),
+            "{with}"
+        );
+        assert!(
+            with.contains("(needed by proc-macros / build scripts and by normal code; counted as compile, not split):\n    1.00s  both v1.0.0\n"),
+            "{with}"
+        );
+        assert!(!without.contains("host dependency"), "{without}");
+        assert!(!without.contains("shared with the host side"), "{without}");
     }
 
     #[test]

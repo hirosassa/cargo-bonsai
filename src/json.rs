@@ -130,6 +130,16 @@ struct TimeByKind {
     unknown_units: usize,
     /// Packages whose library was built several times, typically for host and target.
     built_more_than_once: Vec<Rebuilt>,
+    /// Libraries needed by host-side code and by normal code, counted as `compile`; only with
+    /// `--host-deps`.
+    shared_with_host: Vec<SharedHost>,
+}
+
+#[derive(Serialize)]
+struct SharedHost {
+    name: String,
+    version: String,
+    seconds: f64,
 }
 
 #[derive(Serialize)]
@@ -203,6 +213,15 @@ pub fn time_by_kind(split: &ByKind<'_>) -> Result<String, serde_json::Error> {
                 units: r.units,
                 seconds: rounded(r.seconds),
                 extra_seconds: rounded(r.extra_seconds),
+            })
+            .collect(),
+        shared_with_host: split
+            .shared_with_host
+            .iter()
+            .map(|s| SharedHost {
+                name: s.name.clone(),
+                version: s.version.clone(),
+                seconds: rounded(s.seconds),
             })
             .collect(),
     })
@@ -1502,7 +1521,8 @@ mod tests {
                     ]
                 },
                 "unknown_units": 0,
-                "built_more_than_once": []
+                "built_more_than_once": [],
+                "shared_with_host": []
             })
         );
     }
@@ -1524,6 +1544,40 @@ mod tests {
         assert_eq!(
             value["built_more_than_once"],
             json!([{"name": "p2", "version": "1.0.0", "units": 2, "seconds": 0.75, "extra_seconds": 0.25}])
+        );
+    }
+
+    #[test]
+    fn time_by_kind_json_has_a_host_dependency_row_and_the_shared_list_with_host_sides() {
+        use crate::kinds::Side;
+        let timings = timings_of(
+            r#"
+        {"i":0,"name":"syn","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":2.0,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null},
+        {"i":1,"name":"both","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":1.0,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null}
+    "#,
+        );
+        let flags = [("syn", false), ("both", false)]
+            .into_iter()
+            .map(|(n, p)| ((n.to_owned(), "1.0.0".to_owned()), p))
+            .collect();
+        let sides = [("syn", Side::HostOnly), ("both", Side::Shared)]
+            .into_iter()
+            .map(|(n, s)| ((n.to_owned(), "1.0.0".to_owned()), s))
+            .collect();
+
+        let value =
+            parsed(&time_by_kind(&kinds::by_kind_with_sides(&timings, &flags, &sides, 5)).unwrap());
+
+        let kinds_seen: Vec<&str> = value["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["kind"].as_str().unwrap())
+            .collect();
+        assert!(kinds_seen.contains(&"host_dependency"), "{kinds_seen:?}");
+        assert_eq!(
+            value["shared_with_host"],
+            json!([{"name": "both", "version": "1.0.0", "seconds": 1.0}])
         );
     }
 

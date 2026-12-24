@@ -108,7 +108,7 @@ fn units_by_package<'a>(
                     entry.build_script_seconds += unit.duration;
                 }
                 UnitKind::ProcMacro => entry.proc_macro_seconds += unit.duration,
-                UnitKind::Compile | UnitKind::Unknown => {}
+                UnitKind::Compile | UnitKind::HostDependency | UnitKind::Unknown => {}
             }
         }
         entry
