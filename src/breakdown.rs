@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cost::{self, Cost, CostError, DependencyCost};
 use crate::dep_graph::{DepGraph, Package};
+use crate::kinds::{KindSeconds, ProcMacroFlags, UnitKind, classify};
 use crate::timings::Timings;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -31,6 +32,8 @@ pub struct Breakdown {
     pub root_cost: Cost,
     /// Whether `bytes` mean anything: false for a library-only build.
     pub sized: bool,
+    /// Whether the costs carry build script and proc-macro seconds (`report --kinds`).
+    pub kinds: bool,
     pub rows: Vec<Row>,
     /// Binary bytes no package in the graph claims: std/core/alloc, generics instantiated
     /// from them, C code.
@@ -78,11 +81,19 @@ pub fn single_root(graph: &DepGraph) -> Result<&Package, Error> {
 #[derive(Debug, Default)]
 struct PackageUnits<'a> {
     seconds: f64,
+    build_script_seconds: f64,
+    proc_macro_seconds: f64,
     features: BTreeSet<&'a str>,
 }
 
 /// Totals every package's units in one pass, so a cost lookup does not rescan them all.
-fn units_by_package(timings: &Timings) -> BTreeMap<(&str, &str), PackageUnits<'_>> {
+///
+/// With `flags` (see [`crate::cargo_metadata::proc_macros`]) the build script and proc-macro
+/// parts of the time are split out too; without, they stay 0.
+fn units_by_package<'a>(
+    timings: &'a Timings,
+    flags: Option<&ProcMacroFlags>,
+) -> BTreeMap<(&'a str, &'a str), PackageUnits<'a>> {
     let mut by_package: BTreeMap<(&str, &str), PackageUnits<'_>> = BTreeMap::new();
     for unit in &timings.units {
         let entry = by_package
@@ -91,6 +102,15 @@ fn units_by_package(timings: &Timings) -> BTreeMap<(&str, &str), PackageUnits<'_
         // Summing from `0.0` in unit order keeps the result bit-identical to a fold per
         // package; `Iterator::sum` would start from -0.0, which prints as `-0.00`.
         entry.seconds += unit.duration;
+        if let Some(flags) = flags {
+            match classify(unit, flags) {
+                UnitKind::BuildScriptCompile | UnitKind::BuildScriptRun => {
+                    entry.build_script_seconds += unit.duration;
+                }
+                UnitKind::ProcMacro => entry.proc_macro_seconds += unit.duration,
+                UnitKind::Compile | UnitKind::Unknown => {}
+            }
+        }
         entry
             .features
             .extend(unit.features.iter().map(String::as_str));
@@ -101,9 +121,29 @@ fn units_by_package(timings: &Timings) -> BTreeMap<(&str, &str), PackageUnits<'_
 /// Compile time of every package the build compiled, by name and version.
 #[must_use]
 pub fn seconds_by_package(timings: &Timings) -> BTreeMap<(String, String), f64> {
-    units_by_package(timings)
+    units_by_package(timings, None)
         .into_iter()
         .map(|((name, version), units)| ((name.to_owned(), version.to_owned()), units.seconds))
+        .collect()
+}
+
+/// The build script and proc-macro seconds of every package, by name and version.
+#[must_use]
+pub fn kind_seconds_by_package(
+    timings: &Timings,
+    flags: &ProcMacroFlags,
+) -> BTreeMap<(String, String), KindSeconds> {
+    units_by_package(timings, Some(flags))
+        .into_iter()
+        .map(|((name, version), units)| {
+            (
+                (name.to_owned(), version.to_owned()),
+                KindSeconds {
+                    build_script: units.build_script_seconds,
+                    proc_macro: units.proc_macro_seconds,
+                },
+            )
+        })
         .collect()
 }
 
@@ -131,6 +171,21 @@ pub fn breakdown_with_lib_names(
     sizes: Option<&BTreeMap<String, u64>>,
     lib_names: &BTreeMap<String, String>,
 ) -> Result<Breakdown, Error> {
+    breakdown_with_kinds(graph, timings, sizes, lib_names, None)
+}
+
+/// [`breakdown_with_lib_names`] that, given `flags`, also splits out each cost's build script
+/// and proc-macro seconds (and sets [`Breakdown::kinds`]).
+///
+/// # Errors
+/// Fails when the graph does not have exactly one root, or the sizes overflow.
+pub fn breakdown_with_kinds(
+    graph: &DepGraph,
+    timings: &Timings,
+    sizes: Option<&BTreeMap<String, u64>>,
+    lib_names: &BTreeMap<String, String>,
+    flags: Option<&ProcMacroFlags>,
+) -> Result<Breakdown, Error> {
     let root = single_root(graph)?;
 
     let mut versions: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -156,12 +211,15 @@ pub fn breakdown_with_lib_names(
             .unwrap_or(0)
     };
 
-    let units = units_by_package(timings);
-    let cost_of = |package: &Package| Cost {
-        seconds: units
-            .get(&(package.name.as_str(), package.version.as_str()))
-            .map_or(0.0, |u| u.seconds),
-        bytes: size_of(&package.name),
+    let units = units_by_package(timings, flags);
+    let cost_of = |package: &Package| {
+        let unit = units.get(&(package.name.as_str(), package.version.as_str()));
+        Cost {
+            seconds: unit.map_or(0.0, |u| u.seconds),
+            bytes: size_of(&package.name),
+            build_script_seconds: unit.map_or(0.0, |u| u.build_script_seconds),
+            proc_macro_seconds: unit.map_or(0.0, |u| u.proc_macro_seconds),
+        }
     };
 
     let rows = cost::attribute(graph, root, cost_of)?
@@ -194,6 +252,7 @@ pub fn breakdown_with_lib_names(
         root: root.clone(),
         root_cost: cost_of(root),
         sized: sizes.is_some(),
+        kinds: flags.is_some(),
         rows,
         unattributed_bytes,
         ambiguous_crates: ambiguous.into_iter().map(str::to_owned).collect(),
@@ -215,6 +274,86 @@ mod tests {
 
     fn timings_of(units: &[String]) -> Timings {
         test_support::timings_of(&units.join(","))
+    }
+
+    fn raw_unit(i: usize, name: &str, mode: &str, target: &str, duration: f64) -> String {
+        format!(
+            r#"{{"i":{i},"name":"{name}","version":"1.0.0","mode":"{mode}","target":"{target}","features":[],"start":0.0,"duration":{duration},"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null}}"#
+        )
+    }
+
+    fn kind_timings() -> Timings {
+        test_support::timings_of(
+            &[
+                raw_unit(0, "app", "todo", "", 1.0),
+                raw_unit(1, "dep", "todo", "", 2.0),
+                raw_unit(2, "dep", "todo", " build-script", 0.5),
+                raw_unit(3, "dep", "run-custom-build", " build-script (run)", 1.5),
+                raw_unit(4, "derive", "todo", "", 3.0),
+            ]
+            .join(","),
+        )
+    }
+
+    fn kind_flags() -> ProcMacroFlags {
+        [("app", false), ("dep", false), ("derive", true)]
+            .into_iter()
+            .map(|(n, p)| ((n.to_owned(), "1.0.0".to_owned()), p))
+            .collect()
+    }
+
+    #[test]
+    fn kinds_split_each_costs_build_script_and_proc_macro_seconds() {
+        let graph = parse("0app v1.0.0\n1dep v1.0.0\n1derive v1.0.0\n").unwrap();
+
+        let result = breakdown_with_kinds(
+            &graph,
+            &kind_timings(),
+            None,
+            &BTreeMap::new(),
+            Some(&kind_flags()),
+        )
+        .unwrap();
+
+        let dep = result
+            .rows
+            .iter()
+            .find(|r| r.cost.package.name == "dep")
+            .unwrap();
+        let derive = result
+            .rows
+            .iter()
+            .find(|r| r.cost.package.name == "derive")
+            .unwrap();
+        assert!(result.kinds);
+        assert!((dep.cost.exclusive.seconds - 4.0).abs() < 1e-9);
+        assert!((dep.cost.exclusive.build_script_seconds - 2.0).abs() < 1e-9);
+        assert!((derive.cost.exclusive.proc_macro_seconds - 3.0).abs() < 1e-9);
+        assert!((result.root_cost.build_script_seconds).abs() < 1e-9);
+    }
+
+    #[test]
+    fn without_flags_the_kind_parts_stay_zero_and_kinds_is_off() {
+        let graph = parse("0app v1.0.0\n1dep v1.0.0\n1derive v1.0.0\n").unwrap();
+
+        let result = breakdown(&graph, &kind_timings(), None).unwrap();
+
+        assert!(!result.kinds);
+        assert!(
+            result
+                .rows
+                .iter()
+                .all(|r| r.cost.exclusive.build_script_seconds.abs() < 1e-9)
+        );
+    }
+
+    #[test]
+    fn kind_seconds_by_package_sums_build_script_compile_and_run() {
+        let by = kind_seconds_by_package(&kind_timings(), &kind_flags());
+
+        let dep = by.get(&("dep".to_owned(), "1.0.0".to_owned())).unwrap();
+        assert!((dep.build_script - 2.0).abs() < 1e-9);
+        assert!(dep.proc_macro.abs() < 1e-9);
     }
 
     #[test]

@@ -465,6 +465,13 @@ fn duplicate_version(name: &str, target: &str, version: &VersionUse) -> String {
         format!("  {package}  [{verdict}]\n    pulled in by: {parents}\n    path: {path}\n");
     if let Some(time) = version.time {
         let mut line = format!("    compile time: {:.2}s", time.seconds);
+        if let Some(kinds) = time.kinds {
+            let part = format!(
+                " (build script {:.2}s, proc-macro {:.2}s)",
+                kinds.build_script, kinds.proc_macro
+            );
+            line.push_str(&part);
+        }
         if let Some(saving) = time.saving {
             let part = format!("; dropping it saves about {}", saving_text(saving));
             line.push_str(&part);
@@ -760,15 +767,23 @@ pub fn suggest(result: &Suggestions) -> String {
     out
 }
 
-fn render_row(row: &Row, with_sizes: bool) -> String {
+fn render_row(row: &Row, with_sizes: bool, with_kinds: bool) -> String {
     let Cost {
         seconds: excl,
         bytes: excl_bytes,
+        build_script_seconds: excl_script,
+        proc_macro_seconds: excl_macro,
     } = row.cost.exclusive;
     let Cost {
         seconds: incl,
         bytes: incl_bytes,
+        ..
     } = row.cost.inclusive;
+    let kind_cols = if with_kinds {
+        format!("{excl_script:>10.2}s  {excl_macro:>9.2}s  ")
+    } else {
+        String::new()
+    };
     let size_cols = if with_sizes {
         format!(
             "{:>10}  {:>10}  ",
@@ -784,7 +799,7 @@ fn render_row(row: &Row, with_sizes: bool) -> String {
         format!("  [{}]", row.features.join(","))
     };
     format!(
-        "{excl:>8.2}s  {incl:>8.2}s  {size_cols}{:>6}  {} v{}{features}\n",
+        "{excl:>8.2}s  {incl:>8.2}s  {kind_cols}{size_cols}{:>6}  {} v{}{features}\n",
         row.cost.exclusive_crates, row.cost.package.name, row.cost.package.version
     )
 }
@@ -840,10 +855,21 @@ pub fn report(breakdown: &Breakdown, top: usize) -> String {
     let lines: Vec<String> = breakdown
         .costliest(top)
         .into_iter()
-        .map(|r| render_row(r, breakdown.sized))
+        .map(|r| render_row(r, breakdown.sized, breakdown.kinds))
         .collect();
+    let (kind_header, own_kinds) = if breakdown.kinds {
+        (
+            format!("{:>11}  {:>10}  ", "excl script", "excl macro"),
+            format!(
+                " (build script {:.2}s, proc-macro {:.2}s)",
+                breakdown.root_cost.build_script_seconds, breakdown.root_cost.proc_macro_seconds
+            ),
+        )
+    } else {
+        (String::new(), String::new())
+    };
     format!(
-        "{:>9}  {:>9}  {header}{:>6}  dependency of {}\n{}{} itself: {:.2}s{own}\n{unclaimed}excl = only through that dependency (what removing it would save); incl = also counts crates shared with others\n{caveat}\n",
+        "{:>9}  {:>9}  {kind_header}{header}{:>6}  dependency of {}\n{}{} itself: {:.2}s{own_kinds}{own}\n{unclaimed}excl = only through that dependency (what removing it would save); incl = also counts crates shared with others\n{caveat}\n",
         "excl time",
         "incl time",
         "crates",
@@ -1796,6 +1822,66 @@ Times are wall-clock sums that overlap in parallel builds: a rough guide, not a 
         assert!(
             out.ends_with(&format!("{}\n", crate::duplicates::SIZE_NOTE)),
             "{out}"
+        );
+    }
+
+    #[test]
+    fn duplicate_versions_with_kinds_split_each_versions_time_and_without_they_stay_plain() {
+        let graph = crate::dep_graph::parse("0app v0.1.0\n1x v1.0.0\n1x v2.0.0\n").unwrap();
+        let mut result = crate::duplicates::find(&graph);
+        result.add_times(&graph, |_| 1.5);
+        let plain = duplicate_versions(&result, 5);
+        result.add_kinds(|p| crate::kinds::KindSeconds {
+            build_script: if p.version == "1.0.0" { 0.5 } else { 0.0 },
+            proc_macro: 0.25,
+        });
+
+        let split = duplicate_versions(&result, 5);
+
+        assert!(
+            split.contains("    compile time: 1.50s (build script 0.50s, proc-macro 0.25s)"),
+            "{split}"
+        );
+        assert!(!plain.contains("build script"), "{plain}");
+    }
+
+    fn kinds_breakdown(with_kinds: bool) -> Breakdown {
+        let graph = crate::dep_graph::parse("0app v1.0.0\n1dep v1.0.0\n").unwrap();
+        let timings = timings_of(
+            r#"
+        {"i":0,"name":"app","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":1.0,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null},
+        {"i":1,"name":"dep","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":2.0,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null},
+        {"i":2,"name":"dep","version":"1.0.0","mode":"run-custom-build","target":" build-script (run)","features":[],"start":0.0,"duration":1.5,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null}
+    "#,
+        );
+        let flags: crate::kinds::ProcMacroFlags = [("app", false), ("dep", false)]
+            .into_iter()
+            .map(|(n, p)| ((n.to_owned(), "1.0.0".to_owned()), p))
+            .collect();
+        crate::breakdown::breakdown_with_kinds(
+            &graph,
+            &timings,
+            None,
+            &std::collections::BTreeMap::new(),
+            with_kinds.then_some(&flags),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn report_with_kinds_adds_build_script_and_proc_macro_columns_only_when_asked() {
+        let plain = report(&kinds_breakdown(false), 5);
+        let split = report(&kinds_breakdown(true), 5);
+
+        assert!(!plain.contains("script"), "{plain}");
+        assert!(split.contains("excl script  excl macro"), "{split}");
+        assert!(
+            split.contains("    3.50s      3.50s        1.50s       0.00s       1  dep v1.0.0\n"),
+            "{split}"
+        );
+        assert!(
+            split.contains("app itself: 1.00s (build script 0.00s, proc-macro 0.00s)\n"),
+            "{split}"
         );
     }
 

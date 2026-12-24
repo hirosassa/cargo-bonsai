@@ -12,6 +12,10 @@ use crate::dep_graph::{DepGraph, Package};
 pub struct Cost {
     pub seconds: f64,
     pub bytes: u64,
+    /// The part of `seconds` spent compiling or running build scripts.
+    pub build_script_seconds: f64,
+    /// The part of `seconds` spent compiling proc-macros.
+    pub proc_macro_seconds: f64,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -24,6 +28,8 @@ impl Cost {
     fn add(self, other: Self) -> Result<Self, CostError> {
         Ok(Self {
             seconds: self.seconds + other.seconds,
+            build_script_seconds: self.build_script_seconds + other.build_script_seconds,
+            proc_macro_seconds: self.proc_macro_seconds + other.proc_macro_seconds,
             bytes: self
                 .bytes
                 .checked_add(other.bytes)
@@ -108,6 +114,7 @@ mod tests {
         Cost {
             seconds: 1.0,
             bytes: 10,
+            ..Cost::default()
         }
     }
 
@@ -159,6 +166,7 @@ mod tests {
         let costs = attribute(&graph, root, |p| Cost {
             seconds: 2.5,
             bytes: if p.name == "a" { 7 } else { 0 },
+            ..Cost::default()
         })
         .unwrap();
 
@@ -168,13 +176,32 @@ mod tests {
     }
 
     #[test]
+    fn the_build_script_and_proc_macro_parts_add_up_like_the_total() {
+        let graph = parse("0app v1.0.0\n1a v1.0.0\n2b v1.0.0\n").unwrap();
+        let root = graph.roots().first().unwrap();
+
+        let costs = attribute(&graph, root, |p| Cost {
+            seconds: 3.0,
+            build_script_seconds: if p.name == "b" { 1.0 } else { 0.5 },
+            proc_macro_seconds: 0.25,
+            ..Cost::default()
+        })
+        .unwrap();
+
+        let a = costs.first().unwrap();
+        assert!((a.inclusive.build_script_seconds - 1.5).abs() < 1e-9);
+        assert!((a.inclusive.proc_macro_seconds - 0.5).abs() < 1e-9);
+        assert!((a.exclusive.seconds - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn overflowing_sizes_are_an_error() {
         let graph = parse("0app v1.0.0\n1a v1.0.0\n2b v1.0.0\n").unwrap();
         let root = graph.roots().first().unwrap();
 
         let err = attribute(&graph, root, |_| Cost {
-            seconds: 0.0,
             bytes: u64::MAX,
+            ..Cost::default()
         })
         .unwrap_err();
 

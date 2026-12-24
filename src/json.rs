@@ -289,13 +289,21 @@ struct Amount {
     seconds: f64,
     /// `null` when no binary was built to size.
     bytes: Option<u64>,
+    /// Only with `--kinds`: the part of `seconds` spent on build scripts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_script_seconds: Option<f64>,
+    /// Only with `--kinds`: the part of `seconds` spent on proc-macros.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proc_macro_seconds: Option<f64>,
 }
 
 impl Amount {
-    fn of(cost: Cost, sized: bool) -> Self {
+    fn of(cost: Cost, sized: bool, kinds: bool) -> Self {
         Self {
             seconds: rounded(cost.seconds),
             bytes: sized.then_some(cost.bytes),
+            build_script_seconds: kinds.then(|| rounded(cost.build_script_seconds)),
+            proc_macro_seconds: kinds.then(|| rounded(cost.proc_macro_seconds)),
         }
     }
 }
@@ -413,7 +421,7 @@ fn report_of(breakdown: &Breakdown, top: usize, detail: &Detail) -> Report {
     let sized = breakdown.sized;
     Report {
         package: breakdown.root.to_string(),
-        own: Amount::of(breakdown.root_cost, sized),
+        own: Amount::of(breakdown.root_cost, sized, breakdown.kinds),
         sized,
         unattributed_bytes: sized.then_some(breakdown.unattributed_bytes),
         ambiguous_crates: breakdown.ambiguous_crates.clone(),
@@ -424,8 +432,8 @@ fn report_of(breakdown: &Breakdown, top: usize, detail: &Detail) -> Report {
                 name: row.cost.package.name.clone(),
                 version: row.cost.package.version.clone(),
                 features: row.features.clone(),
-                exclusive: Amount::of(row.cost.exclusive, sized),
-                inclusive: Amount::of(row.cost.inclusive, sized),
+                exclusive: Amount::of(row.cost.exclusive, sized, breakdown.kinds),
+                inclusive: Amount::of(row.cost.inclusive, sized, breakdown.kinds),
                 exclusive_crates: row.cost.exclusive_crates,
             })
             .collect(),
@@ -811,6 +819,12 @@ struct DuplicateVersion {
     /// Only with `--time`, and not for the target: what dropping this version saves.
     #[serde(skip_serializing_if = "Option::is_none")]
     saving: Option<DuplicateSaving>,
+    /// Only with `--time --kinds`: the part of `time_seconds` spent on build scripts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_script_seconds: Option<f64>,
+    /// Only with `--time --kinds`: the part of `time_seconds` spent on proc-macros.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proc_macro_seconds: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -889,6 +903,14 @@ pub fn duplicate_versions(result: &Duplicates, top: usize) -> Result<String, ser
                         },
                         time_seconds: v.time.map(|t| rounded(t.seconds)),
                         saving: v.time.and_then(|t| t.saving).map(Into::into),
+                        build_script_seconds: v
+                            .time
+                            .and_then(|t| t.kinds)
+                            .map(|k| rounded(k.build_script)),
+                        proc_macro_seconds: v
+                            .time
+                            .and_then(|t| t.kinds)
+                            .map(|k| rounded(k.proc_macro)),
                     })
                     .collect(),
                 extra_versions: c.extra_versions(),
@@ -1502,6 +1524,73 @@ mod tests {
         assert_eq!(
             value["built_more_than_once"],
             json!([{"name": "p2", "version": "1.0.0", "units": 2, "seconds": 0.75, "extra_seconds": 0.25}])
+        );
+    }
+
+    #[test]
+    fn report_json_adds_kind_seconds_only_with_kinds() {
+        let graph = parse("0app v1.0.0\n1dep v2.0.0\n").unwrap();
+        let timings = timings_of(
+            r#"
+        {"i":0,"name":"app","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":1.0,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null},
+        {"i":1,"name":"dep","version":"2.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":2.0,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null},
+        {"i":2,"name":"dep","version":"2.0.0","mode":"run-custom-build","target":" build-script (run)","features":[],"start":0.0,"duration":1.5,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null}
+    "#,
+        );
+        let flags: crate::kinds::ProcMacroFlags = [("app", "1.0.0"), ("dep", "2.0.0")]
+            .into_iter()
+            .map(|(n, v)| ((n.to_owned(), v.to_owned()), false))
+            .collect();
+        let build = |with: bool| {
+            crate::breakdown::breakdown_with_kinds(
+                &graph,
+                &timings,
+                None,
+                &BTreeMap::new(),
+                with.then_some(&flags),
+            )
+            .unwrap()
+        };
+
+        let plain = parsed(&report(&build(false), 5).unwrap());
+        let split = parsed(&report(&build(true), 5).unwrap());
+
+        assert!(
+            plain["dependencies"][0]["exclusive"]
+                .get("build_script_seconds")
+                .is_none()
+        );
+        assert_eq!(
+            split["dependencies"][0]["exclusive"]["build_script_seconds"],
+            1.5
+        );
+        assert_eq!(
+            split["dependencies"][0]["exclusive"]["proc_macro_seconds"],
+            0.0
+        );
+        assert_eq!(split["own"]["build_script_seconds"], 0.0);
+    }
+
+    #[test]
+    fn versions_json_adds_kind_seconds_only_after_add_kinds() {
+        let graph = parse("0app v1.0.0\n1x v1.0.0\n1x v2.0.0\n").unwrap();
+        let mut found = duplicates::find(&graph);
+        found.add_times(&graph, |_| 1.0);
+        let plain = parsed(&duplicate_versions(&found, 5).unwrap());
+        found.add_kinds(|_| crate::kinds::KindSeconds {
+            build_script: 0.4,
+            proc_macro: 0.1,
+        });
+
+        let split = parsed(&duplicate_versions(&found, 5).unwrap());
+
+        let version = &split["crates"][0]["versions"][0];
+        assert_eq!(version["build_script_seconds"], 0.4);
+        assert_eq!(version["proc_macro_seconds"], 0.1);
+        assert!(
+            plain["crates"][0]["versions"][0]
+                .get("build_script_seconds")
+                .is_none()
         );
     }
 

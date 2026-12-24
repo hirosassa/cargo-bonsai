@@ -163,6 +163,14 @@ Sizes come from the symbols in the linked binary, so they need a binary target; 
 library-only package the size columns are left out. Use `--bin` to choose among several
 binaries, and `--release` for sizes that mean something.
 
+Add `--kinds` to see how much of each dependency's exclusive time is build scripts and
+proc-macros: two extra columns, `excl script` (compiling and running its `build.rs`) and
+`excl macro` (compiling it, when it is a proc-macro), and the same split on the
+`itself` line. They are parts of `excl time`, not extra time. `--json` then adds
+`build_script_seconds` and `proc_macro_seconds` to `own` and to each `exclusive` /
+`inclusive`. Without `--kinds` the output is exactly as before. Proc-macros are looked up in
+`cargo metadata`, as in `time --by kind`.
+
 ## `why`: what keeps a symbol in the binary?
 
 ```
@@ -459,6 +467,12 @@ biggest saving first. Read it as a guide:
   whether a bump is possible at all.
 - Two packages with the same name and version but different sources (a `[patch]`) share
   one time, as everywhere else in `cargo-bonsai`.
+
+With `--time --kinds` each version's line also says how much of its own time is build script
+and proc-macro work (`(build script 0.30s, proc-macro 0.00s)`; `--json` adds
+`build_script_seconds` and `proc_macro_seconds` next to `time_seconds`). The saving stays one
+number: splitting it would need the reachability walk repeated per kind. `--kinds` needs
+`--time` and changes nothing without it.
 
 `report` leaves these crates *not attributed* in its size table (symbols carry no version),
 so **`versions` gives no size per version either**, and says so in its output. `--json`

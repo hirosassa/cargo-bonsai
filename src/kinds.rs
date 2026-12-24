@@ -75,6 +75,13 @@ pub fn classify(unit: &Unit, flags: &ProcMacroFlags) -> UnitKind {
     }
 }
 
+/// The build script and proc-macro parts of a package's compile time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KindSeconds {
+    pub build_script: f64,
+    pub proc_macro: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct KindTotal {
     pub kind: UnitKind,
