@@ -83,6 +83,57 @@ pub struct KindTotal {
     pub seconds: f64,
 }
 
+/// A package whose library was built several times in one build.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rebuilt {
+    pub name: String,
+    pub version: String,
+    pub units: usize,
+    /// Sum of all its units' durations.
+    pub seconds: f64,
+    /// `seconds` without the first unit of the report: what the repeated builds cost on top.
+    pub extra_seconds: f64,
+}
+
+/// Packages whose library appears as several units, slowest total first.
+///
+/// With `--target`, a crate needed by both proc-macros / build scripts (built for the host) and
+/// the target is compiled twice, and the timings report does not say which side a unit is on.
+/// Build scripts and binaries or tests (which have a `target`) are not counted: a package
+/// legitimately has one of each next to its library.
+#[must_use]
+pub fn built_more_than_once(timings: &Timings) -> Vec<Rebuilt> {
+    let mut by_package: BTreeMap<(&str, &str), Vec<&Unit>> = BTreeMap::new();
+    for unit in timings
+        .units
+        .iter()
+        .filter(|u| u.target.is_empty() && u.mode != "run-custom-build")
+    {
+        by_package
+            .entry((&unit.name, &unit.version))
+            .or_default()
+            .push(unit);
+    }
+    let mut rebuilt: Vec<Rebuilt> = by_package
+        .into_iter()
+        .filter(|(_, units)| units.len() > 1)
+        .map(|((name, version), mut units)| {
+            units.sort_by_key(|u| u.index);
+            let seconds = units.iter().fold(0.0, |acc, u| acc + u.duration);
+            let first = units.first().map_or(0.0, |u| u.duration);
+            Rebuilt {
+                name: name.to_owned(),
+                version: version.to_owned(),
+                units: units.len(),
+                seconds,
+                extra_seconds: seconds - first,
+            }
+        })
+        .collect();
+    rebuilt.sort_by(|a, b| b.seconds.total_cmp(&a.seconds));
+    rebuilt
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ByKind<'a> {
     pub build_seconds: f64,
@@ -93,6 +144,8 @@ pub struct ByKind<'a> {
     /// The same split restricted to the critical path.
     pub critical_totals: Vec<KindTotal>,
     pub critical_units: Vec<(&'a Unit, UnitKind)>,
+    /// Packages built more than once, at most `top` of them.
+    pub rebuilt: Vec<Rebuilt>,
 }
 
 impl ByKind<'_> {
@@ -176,6 +229,10 @@ pub fn by_kind<'a>(timings: &'a Timings, flags: &ProcMacroFlags, top: usize) -> 
         .collect(),
         critical_totals: totals(&critical),
         critical_units: critical,
+        rebuilt: built_more_than_once(timings)
+            .into_iter()
+            .take(top)
+            .collect(),
     }
 }
 
@@ -397,6 +454,73 @@ mod tests {
             .find(|x| x.kind == UnitKind::ProcMacro)
             .unwrap();
         assert!(proc_macro.seconds.is_sign_positive());
+    }
+
+    fn lib_unit(i: usize, name: &str, features: &str, duration: f64) -> String {
+        format!(
+            r#"{{"i":{i},"name":"{name}","version":"1.0.0","mode":"todo","target":"","features":[{features}],"start":0.0,"duration":{duration},"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null}}"#
+        )
+    }
+
+    #[test]
+    fn a_library_built_twice_is_reported_with_its_extra_cost() {
+        let t = timings(&[
+            lib_unit(0, "proc-macro2", "\"proc-macro\"", 0.2),
+            lib_unit(1, "proc-macro2", "", 0.15),
+            lib_unit(2, "once", "", 5.0),
+        ]);
+
+        let rebuilt = built_more_than_once(&t);
+
+        assert_eq!(rebuilt.len(), 1);
+        let only = rebuilt.first().unwrap();
+        assert_eq!((only.name.as_str(), only.units), ("proc-macro2", 2));
+        assert!(close(only.seconds, 0.35));
+        assert!(close(only.extra_seconds, 0.15));
+    }
+
+    #[test]
+    fn a_library_with_a_build_script_and_a_binary_is_not_built_twice() {
+        let t = timings(&[
+            unit(0, "pkg", "todo", "", 1.0, &[]),
+            unit(1, "pkg", "todo", " build-script", 1.0, &[]),
+            unit(
+                2,
+                "pkg",
+                "run-custom-build",
+                " build-script (run)",
+                1.0,
+                &[],
+            ),
+            unit(3, "pkg", "todo", " pkg \\\"bin\\\"", 1.0, &[]),
+        ]);
+
+        assert_eq!(built_more_than_once(&t).len(), 0);
+    }
+
+    #[test]
+    fn different_versions_are_different_packages() {
+        let t = timings(&[
+            unit(0, "dup", "todo", "", 1.0, &[]),
+            r#"{"i":1,"name":"dup","version":"2.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":1.0,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null}"#.to_owned(),
+        ]);
+
+        assert_eq!(built_more_than_once(&t).len(), 0);
+    }
+
+    #[test]
+    fn rebuilt_packages_are_sorted_by_total_and_cut_at_top() {
+        let t = timings(&[
+            lib_unit(0, "small", "", 0.1),
+            lib_unit(1, "small", "\"x\"", 0.1),
+            lib_unit(2, "big", "", 2.0),
+            lib_unit(3, "big", "\"x\"", 2.0),
+        ]);
+
+        let split = by_kind(&t, &ProcMacroFlags::new(), 1);
+
+        let names: Vec<&str> = split.rebuilt.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["big"]);
     }
 
     #[test]
