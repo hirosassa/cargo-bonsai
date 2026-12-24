@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::dep_graph::{DepGraph, Package};
+use crate::kinds::KindSeconds;
 
 /// Why no size is given per version: shown with every rendering so nobody reads a missing
 /// number as zero.
@@ -43,6 +44,9 @@ pub struct VersionTime {
     pub seconds: f64,
     /// What dropping this version saves; `None` for the target, which stays.
     pub saving: Option<Saving>,
+    /// How much of `seconds` is build script and proc-macro work; set by
+    /// [`Duplicates::add_kinds`].
+    pub kinds: Option<KindSeconds>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,6 +145,7 @@ impl Duplicates {
                 version.time = Some(VersionTime {
                     seconds: seconds_of(&version.package),
                     saving: version_saving,
+                    kinds: None,
                 });
             }
             krate.saving = Some(crate_saving);
@@ -151,6 +156,19 @@ impl Duplicates {
             let seconds = |c: &DuplicateCrate| c.saving.map_or(0.0, |s| s.seconds);
             seconds(b).total_cmp(&seconds(a))
         });
+    }
+}
+
+impl Duplicates {
+    /// Splits each version's compile time (see [`Duplicates::add_times`], which must run first)
+    /// into its build script and proc-macro parts. The saving of dropping a version is left as
+    /// one number: the split would need the reachability walk repeated per kind.
+    pub fn add_kinds(&mut self, kind_of: impl Fn(&Package) -> KindSeconds) {
+        for version in self.crates.iter_mut().flat_map(|c| &mut c.versions) {
+            if let Some(time) = &mut version.time {
+                time.kinds = Some(kind_of(&version.package));
+            }
+        }
     }
 }
 

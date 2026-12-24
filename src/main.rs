@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cargo_bonsai::ablate::{self, AblateOptions};
-use cargo_bonsai::breakdown::{self, breakdown_with_lib_names};
+use cargo_bonsai::breakdown::{self, breakdown_with_kinds};
 use cargo_bonsai::cargo_args::BuildSelection;
 use cargo_bonsai::cargo_build::{self, TimeOptions};
 use cargo_bonsai::cargo_metadata;
@@ -15,7 +15,7 @@ use cargo_bonsai::detail::Detail;
 use cargo_bonsai::diff::{self, Gate};
 use cargo_bonsai::duplicates;
 use cargo_bonsai::json;
-use cargo_bonsai::kinds;
+use cargo_bonsai::kinds::{self, KindSeconds};
 use cargo_bonsai::lines;
 use cargo_bonsai::suggest;
 use cargo_bonsai::symbols;
@@ -88,6 +88,9 @@ enum Command {
         /// Also list generic functions instantiated several times, by total size
         #[arg(long)]
         duplicates: bool,
+        /// Also show how much of each dependency's time is build scripts and proc-macros
+        #[arg(long)]
+        kinds: bool,
         /// Report every member of the workspace in turn (one clean build each) instead of one package
         #[arg(long, conflicts_with_all = ["package", "bin"])]
         workspace: bool,
@@ -149,6 +152,7 @@ enum Command {
 }
 
 #[derive(Args)]
+#[expect(clippy::struct_excessive_bools, reason = "independent CLI flags")]
 struct VersionsArgs {
     /// How many crates to list, the ones with the most versions first
     #[arg(long, default_value_t = 20)]
@@ -162,6 +166,9 @@ struct VersionsArgs {
     /// With `--time`, build in release mode
     #[arg(long, requires = "time")]
     release: bool,
+    /// With `--time`, also split each version's time into build scripts and proc-macros
+    #[arg(long, requires = "time")]
+    kinds: bool,
     /// With `--time`, number of parallel jobs (cargo's `-j`)
     #[arg(short, long, requires = "time")]
     jobs: Option<u32>,
@@ -264,6 +271,7 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             by,
             depth,
             duplicates,
+            kinds,
             workspace,
             options,
         } => {
@@ -272,6 +280,7 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
                 by,
                 depth,
                 duplicates,
+                kinds,
             };
             run_report_or_workspace(top, &view, &options, workspace)
         }
@@ -348,6 +357,7 @@ struct ReportView<'a> {
     by: SizeBy,
     depth: Option<u8>,
     duplicates: bool,
+    kinds: bool,
 }
 
 impl ReportView<'_> {
@@ -422,8 +432,13 @@ fn report_built(
         by,
         depth,
         duplicates,
+        kinds,
     } = *view;
     let lib_names = cargo_metadata::lib_names(&options.build)?;
+    // Before the build, like `lib_names`: a metadata failure should not cost a full build.
+    let proc_macros = kinds
+        .then(|| cargo_metadata::proc_macros(&options.build))
+        .transpose()?;
     let by_file = matches!(by, SizeBy::File);
     let roots = if by_file {
         source_roots(&options.build)?
@@ -461,7 +476,13 @@ fn report_built(
         None => Detail::default(),
     };
     Ok((
-        breakdown_with_lib_names(graph, &timings, sizes.as_ref(), &lib_names)?,
+        breakdown_with_kinds(
+            graph,
+            &timings,
+            sizes.as_ref(),
+            &lib_names,
+            proc_macros.as_ref(),
+        )?,
         detail,
     ))
 }
@@ -472,6 +493,7 @@ fn run_versions(args: VersionsArgs) -> Result<Outcome, Box<dyn Error>> {
         workspace,
         time,
         release,
+        kinds,
         jobs,
         build,
     } = args;
@@ -491,18 +513,34 @@ fn run_versions(args: VersionsArgs) -> Result<Outcome, Box<dyn Error>> {
     // The tree comes first: a typo in `-p` fails before a full build, and a build with
     // nothing duplicated is not worth running.
     if let Some(options) = timed.filter(|_| !found.crates.is_empty()) {
+        let proc_macros = kinds
+            .then(|| cargo_metadata::proc_macros(build))
+            .transpose()?;
         let html = if workspace {
             cargo_build::run_workspace(&options)?
         } else {
             cargo_build::run(&options)?
         };
-        let seconds = breakdown::seconds_by_package(&timings::parse(&html)?);
+        let timings = timings::parse(&html)?;
+        let seconds = breakdown::seconds_by_package(&timings);
         found.add_times(&graph, |p| {
             seconds
                 .get(&(p.name.clone(), p.version.clone()))
                 .copied()
                 .unwrap_or(0.0)
         });
+        if let Some(flags) = &proc_macros {
+            let kind_seconds = breakdown::kind_seconds_by_package(&timings, flags);
+            found.add_kinds(|p| {
+                kind_seconds
+                    .get(&(p.name.clone(), p.version.clone()))
+                    .copied()
+                    .unwrap_or(KindSeconds {
+                        build_script: 0.0,
+                        proc_macro: 0.0,
+                    })
+            });
+        }
     }
     Ok(Outcome::Versions(found, top))
 }
