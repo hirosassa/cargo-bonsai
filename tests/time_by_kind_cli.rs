@@ -115,11 +115,38 @@ fn json_has_the_kind_schema_and_the_default_output_is_unchanged() {
     );
     assert_eq!(value["slowest_proc_macros"][0]["name"], "derive_it");
     assert_eq!(value["unknown_units"], 0);
+    assert_eq!(value["built_more_than_once"], serde_json::json!([]));
     let plain = success_stdout(&plain);
     assert!(
         !plain.contains("share") && !plain.contains("slowest"),
         "{plain}"
     );
+}
+
+#[test]
+fn an_explicit_target_still_classifies_and_reports_no_repeated_builds_for_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    project(dir.path());
+    let host = std::process::Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .unwrap();
+    let host = String::from_utf8(host.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("host: ").map(str::to_owned))
+        .unwrap();
+
+    let out = bonsai()
+        .args(["time", "--by", "kind", "--target", &host, "--manifest-path"])
+        .arg(dir.path().join("app/Cargo.toml"))
+        .output()
+        .unwrap();
+
+    let stdout = success_stdout(&out);
+    assert!(stdout.contains("proc-macro "), "{stdout}");
+    assert!(stdout.contains("derive_it v0.2.0"), "{stdout}");
+    assert!(!stdout.contains("built more than once"), "{stdout}");
 }
 
 #[test]

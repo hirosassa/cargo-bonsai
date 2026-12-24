@@ -6,7 +6,7 @@ use crate::cost::Cost;
 use crate::detail::Detail;
 use crate::diff::{DependencyChange, Diff, Kind, Verdict, Violation};
 use crate::duplicates::{self, DuplicateCrate, Duplicates, Saving, Unify, VersionUse};
-use crate::kinds::{self, ByKind, KindTotal, UnitKind};
+use crate::kinds::{self, ByKind, KindTotal, Rebuilt, UnitKind};
 use crate::lines::FileSizes;
 use crate::suggest::{self, Change, Suggestions};
 use crate::symbols;
@@ -124,6 +124,25 @@ fn slowest_rows(title: &str, units: &[(&Unit, UnitKind)]) -> String {
     format!("\n{title}:\n{}", unit_rows(units))
 }
 
+fn rebuilt_rows(rebuilt: &[Rebuilt]) -> String {
+    if rebuilt.is_empty() {
+        return String::new();
+    }
+    let rows: Vec<String> = rebuilt
+        .iter()
+        .map(|r| {
+            format!(
+                "  {:>6.2}s  {} v{}  built {} times, {:.2}s of it repeated\n",
+                r.seconds, r.name, r.version, r.units, r.extra_seconds
+            )
+        })
+        .collect();
+    format!(
+        "\nbuilt more than once (typically for both host and target with --target; the report does not say which):\n{}",
+        rows.concat()
+    )
+}
+
 /// Renders the build time split by what each unit is (compile, build script, proc-macro),
 /// the slowest build scripts and proc-macros, and how much of the critical path each kind holds.
 #[must_use]
@@ -153,7 +172,7 @@ pub fn time_by_kind(split: &ByKind<'_>) -> String {
         format!("build scripts and proc-macros on the critical path:\n{on_path}")
     };
     format!(
-        "{:<22}{:>6}  {:>9}  {:>6}\n{}{:<22}{:>6}  {:>8.2}s\n{}{}\ncritical path ({critical:.2}s of unit time; share of that):\n{}{on_path}\nbuild took {:.2}s; unit times are wall-clock sums and overlap, so they exceed it\n",
+        "{:<22}{:>6}  {:>9}  {:>6}\n{}{:<22}{:>6}  {:>8.2}s\n{}{}\ncritical path ({critical:.2}s of unit time; share of that):\n{}{on_path}{}\nbuild took {:.2}s; unit times are wall-clock sums and overlap, so they exceed it\n",
         "kind",
         "units",
         "seconds",
@@ -165,6 +184,7 @@ pub fn time_by_kind(split: &ByKind<'_>) -> String {
         slowest_rows("slowest build scripts", &split.slowest_build_scripts),
         slowest_rows("slowest proc-macros", &macros),
         kind_rows(&split.critical_totals, critical),
+        rebuilt_rows(&split.rebuilt),
         split.build_seconds,
     )
 }
@@ -1103,6 +1123,28 @@ build scripts and proc-macros on the critical path:
 build took 4.00s; unit times are wall-clock sums and overlap, so they exceed it
 "
         );
+    }
+
+    #[test]
+    fn time_by_kind_lists_packages_built_more_than_once_only_when_there_are_some() {
+        let timings = timings_of(
+            r#"
+        {"i":0,"name":"p2","version":"1.0.0","mode":"todo","target":"","features":["proc-macro"],"start":0.0,"duration":0.5,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null},
+        {"i":1,"name":"p2","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":0.25,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null}
+    "#,
+        );
+        let flags = [(("p2".to_owned(), "1.0.0".to_owned()), false)]
+            .into_iter()
+            .collect();
+
+        let with = time_by_kind(&kinds::by_kind(&timings, &flags, 5));
+        let without = time_by_kind(&kinds::by_kind(&kind_sample(), &kind_flags(), 5));
+
+        assert!(
+            with.contains("    0.75s  p2 v1.0.0  built 2 times, 0.25s of it repeated\n"),
+            "{with}"
+        );
+        assert!(!without.contains("built more than once"), "{without}");
     }
 
     #[test]

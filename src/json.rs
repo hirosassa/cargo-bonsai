@@ -128,6 +128,17 @@ struct TimeByKind {
     critical_path: KindCriticalPath,
     /// Units that are neither build scripts nor listed by `cargo metadata`.
     unknown_units: usize,
+    /// Packages whose library was built several times, typically for host and target.
+    built_more_than_once: Vec<Rebuilt>,
+}
+
+#[derive(Serialize)]
+struct Rebuilt {
+    name: String,
+    version: String,
+    units: usize,
+    seconds: f64,
+    extra_seconds: f64,
 }
 
 fn kind_shares(totals: &[KindTotal], whole: f64) -> Vec<KindShare> {
@@ -183,6 +194,17 @@ pub fn time_by_kind(split: &ByKind<'_>) -> Result<String, serde_json::Error> {
             .filter(|t| t.kind == UnitKind::Unknown)
             .map(|t| t.units)
             .sum(),
+        built_more_than_once: split
+            .rebuilt
+            .iter()
+            .map(|r| Rebuilt {
+                name: r.name.clone(),
+                version: r.version.clone(),
+                units: r.units,
+                seconds: rounded(r.seconds),
+                extra_seconds: rounded(r.extra_seconds),
+            })
+            .collect(),
     })
 }
 
@@ -1457,8 +1479,29 @@ mod tests {
                         unit("app", "compile", 1.0)
                     ]
                 },
-                "unknown_units": 0
+                "unknown_units": 0,
+                "built_more_than_once": []
             })
+        );
+    }
+
+    #[test]
+    fn time_by_kind_json_lists_packages_built_more_than_once_in_milliseconds() {
+        let timings = timings_of(
+            r#"
+        {"i":0,"name":"p2","version":"1.0.0","mode":"todo","target":"","features":["proc-macro"],"start":0.0,"duration":0.5,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null},
+        {"i":1,"name":"p2","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":0.25,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null}
+    "#,
+        );
+        let flags = [(("p2".to_owned(), "1.0.0".to_owned()), false)]
+            .into_iter()
+            .collect();
+
+        let value = parsed(&time_by_kind(&kinds::by_kind(&timings, &flags, 5)).unwrap());
+
+        assert_eq!(
+            value["built_more_than_once"],
+            json!([{"name": "p2", "version": "1.0.0", "units": 2, "seconds": 0.75, "extra_seconds": 0.25}])
         );
     }
 

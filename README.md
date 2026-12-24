@@ -122,6 +122,15 @@ row rather than as a compile. `--top` limits the build-script and proc-macro lis
 (`kinds`, `slowest_build_scripts`, `slowest_proc_macros`, `critical_path`); the default
 `time` output is unchanged.
 
+With `--target`, a crate needed both by proc-macros / build scripts (built for the host) and
+by the target is compiled twice. The timings report does not say which side a unit is on, so
+nothing is labelled host or target; instead a "built more than once" list appears (only when
+there is something to list) with each package's total and the part that is repeated, and
+`--json` has `built_more_than_once` (empty otherwise). Units with the same name and version
+and no target of their own (so not build scripts, binaries or tests) count. Only a
+non-host `--target` can produce this, which CI cannot reproduce; the detection is covered by
+unit tests on the report data.
+
 Limit: only units that are themselves build scripts or proc-macros are counted as such.
 `syn`, `quote` and `proc-macro2` stay normal crates even when only proc-macros and build
 scripts depend on them, so the time of the proc-macro stack is split across kinds.
