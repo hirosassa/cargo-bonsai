@@ -1,7 +1,7 @@
 //! Splits the time of a build by what each unit is: a normal compile, a build script (compiled
 //! or run) or a proc-macro. Pure; the proc-macro flags come from `cargo metadata`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::timings::{Timings, Unit};
 
@@ -11,16 +11,20 @@ pub enum UnitKind {
     BuildScriptCompile,
     BuildScriptRun,
     ProcMacro,
+    /// A library only proc-macros and build scripts need (`syn` when no normal code uses it);
+    /// only told apart with host sides (`time --by kind --host-deps`).
+    HostDependency,
     /// Not a build script and absent from `cargo metadata`, so it cannot be told apart.
     Unknown,
 }
 
 impl UnitKind {
-    pub const ALL: [UnitKind; 5] = [
+    pub const ALL: [UnitKind; 6] = [
         UnitKind::Compile,
         UnitKind::BuildScriptCompile,
         UnitKind::BuildScriptRun,
         UnitKind::ProcMacro,
+        UnitKind::HostDependency,
         UnitKind::Unknown,
     ];
 
@@ -31,6 +35,7 @@ impl UnitKind {
             UnitKind::BuildScriptCompile => "build script compile",
             UnitKind::BuildScriptRun => "build script run",
             UnitKind::ProcMacro => "proc-macro",
+            UnitKind::HostDependency => "host dependency",
             UnitKind::Unknown => "unknown",
         }
     }
@@ -43,6 +48,7 @@ impl UnitKind {
             UnitKind::BuildScriptCompile => "build_script_compile",
             UnitKind::BuildScriptRun => "build_script_run",
             UnitKind::ProcMacro => "proc_macro",
+            UnitKind::HostDependency => "host_dependency",
             UnitKind::Unknown => "unknown",
         }
     }
@@ -58,19 +64,42 @@ impl UnitKind {
 /// `(package name, version)` -> whether the package is a proc-macro, from `cargo metadata`.
 pub type ProcMacroFlags = BTreeMap<(String, String), bool>;
 
+/// Which side of a `--target` build a library that is not a proc-macro serves, when it is not
+/// plain target code. Packages the map does not list are target code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// Only proc-macros and build scripts (directly or through each other) need it.
+    HostOnly,
+    /// Needed by both host-side and normal code, e.g. `syn` also used by a normal library.
+    Shared,
+}
+
+/// `(package name, version)` -> its [`Side`], where it is not target code.
+pub type HostSides = BTreeMap<(String, String), Side>;
+
 /// What `unit` is. Build scripts are recognised by the timings report itself; proc-macros only
 /// by the metadata, since the report lists them like any other library.
 #[must_use]
 pub fn classify(unit: &Unit, flags: &ProcMacroFlags) -> UnitKind {
+    classify_with_sides(unit, flags, &HostSides::new())
+}
+
+/// [`classify`] that also tells host-only libraries apart from normal compiles.
+#[must_use]
+pub fn classify_with_sides(unit: &Unit, flags: &ProcMacroFlags, sides: &HostSides) -> UnitKind {
     if unit.mode == "run-custom-build" || unit.target == "build-script (run)" {
         return UnitKind::BuildScriptRun;
     }
     if unit.target == "build-script" {
         return UnitKind::BuildScriptCompile;
     }
-    match flags.get(&(unit.name.clone(), unit.version.clone())) {
+    let key = (unit.name.clone(), unit.version.clone());
+    match flags.get(&key) {
         None => UnitKind::Unknown,
         Some(true) if unit.target.is_empty() => UnitKind::ProcMacro,
+        Some(_) if unit.target.is_empty() && sides.get(&key) == Some(&Side::HostOnly) => {
+            UnitKind::HostDependency
+        }
         Some(_) => UnitKind::Compile,
     }
 }
@@ -153,6 +182,8 @@ pub struct ByKind<'a> {
     pub critical_units: Vec<(&'a Unit, UnitKind)>,
     /// Packages built more than once, at most `top` of them.
     pub rebuilt: Vec<Rebuilt>,
+    /// Libraries host-side code shares with normal code (empty without host sides).
+    pub shared_with_host: Vec<SharedWithHost>,
 }
 
 impl ByKind<'_> {
@@ -187,7 +218,7 @@ fn totals(units: &[(&Unit, UnitKind)]) -> Vec<KindTotal> {
                 seconds: of_kind.fold(0.0, |acc, (u, _)| acc + u.duration),
             }
         })
-        .filter(|t| t.kind != UnitKind::Unknown || t.units > 0)
+        .filter(|t| !matches!(t.kind, UnitKind::Unknown | UnitKind::HostDependency) || t.units > 0)
         .collect()
 }
 
@@ -201,20 +232,149 @@ fn slowest<'a>(
     units
 }
 
+/// One resolved dependency edge, by the kinds of dependency it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostEdge {
+    pub to: String,
+    /// A `[dependencies]` edge.
+    pub normal: bool,
+    /// A `[build-dependencies]` edge.
+    pub build: bool,
+}
+
+/// The package graph as cargo resolved it, with just what the host / target split needs.
+/// Dev-dependency edges are left out by whoever builds it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostGraph {
+    pub proc_macros: BTreeSet<String>,
+    pub edges: BTreeMap<String, Vec<HostEdge>>,
+    pub roots: Vec<String>,
+}
+
+/// Which packages are host-only or shared between the host and the target, by package id.
+///
+/// Target code is what the roots reach through normal edges without going into a proc-macro.
+/// Host code starts at proc-macros and build dependencies and follows every edge from there.
+/// A package only the host reaches is [`Side::HostOnly`]; one both reach is [`Side::Shared`].
+#[must_use]
+pub fn host_sides(graph: &HostGraph) -> BTreeMap<String, Side> {
+    let children = |id: &str, wanted: fn(&HostEdge) -> bool| -> Vec<&str> {
+        graph
+            .edges
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter(|e| wanted(e))
+            .map(|e| e.to.as_str())
+            .collect()
+    };
+    let mut target: BTreeSet<&str> = BTreeSet::new();
+    let mut entries: BTreeSet<&str> = BTreeSet::new();
+    let mut pending: Vec<&str> = Vec::new();
+    for root in &graph.roots {
+        if graph.proc_macros.contains(root) {
+            entries.insert(root);
+        } else {
+            pending.push(root);
+        }
+    }
+    while let Some(id) = pending.pop() {
+        if !target.insert(id) {
+            continue;
+        }
+        entries.extend(children(id, |e| e.build));
+        for child in children(id, |e| e.normal) {
+            if graph.proc_macros.contains(child) {
+                target.insert(child);
+                entries.insert(child);
+            } else {
+                pending.push(child);
+            }
+        }
+    }
+    let mut host: BTreeSet<&str> = BTreeSet::new();
+    let mut pending: Vec<&str> = entries.into_iter().collect();
+    while let Some(id) = pending.pop() {
+        if host.insert(id) {
+            pending.extend(children(id, |e| e.normal || e.build));
+        }
+    }
+    host.into_iter()
+        .map(|id| {
+            let side = if target.contains(id) {
+                Side::Shared
+            } else {
+                Side::HostOnly
+            };
+            (id.to_owned(), side)
+        })
+        .collect()
+}
+
+/// A library counted as a normal compile although host-side code needs it too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedWithHost {
+    pub name: String,
+    pub version: String,
+    pub seconds: f64,
+}
+
+/// The packages `sides` calls [`Side::Shared`] that were compiled, slowest first. Their time
+/// stays in `compile`: it is not split between the two sides.
+fn shared_with_host(
+    classified: &[(&Unit, UnitKind)],
+    sides: &HostSides,
+    top: usize,
+) -> Vec<SharedWithHost> {
+    let mut seconds: BTreeMap<(&str, &str), f64> = BTreeMap::new();
+    for (unit, kind) in classified {
+        let key = (unit.name.clone(), unit.version.clone());
+        if *kind == UnitKind::Compile
+            && unit.target.is_empty()
+            && sides.get(&key) == Some(&Side::Shared)
+        {
+            *seconds.entry((&unit.name, &unit.version)).or_insert(0.0) += unit.duration;
+        }
+    }
+    let mut shared: Vec<SharedWithHost> = seconds
+        .into_iter()
+        .map(|((name, version), seconds)| SharedWithHost {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            seconds,
+        })
+        .collect();
+    shared.sort_by(|a, b| b.seconds.total_cmp(&a.seconds));
+    shared.truncate(top);
+    shared
+}
+
 /// Splits the build by [`UnitKind`], listing the `top` slowest build scripts and proc-macros.
 #[must_use]
 pub fn by_kind<'a>(timings: &'a Timings, flags: &ProcMacroFlags, top: usize) -> ByKind<'a> {
+    by_kind_with_sides(timings, flags, &HostSides::new(), top)
+}
+
+/// [`by_kind`] that also separates host-only libraries and lists the shared ones.
+#[must_use]
+pub fn by_kind_with_sides<'a>(
+    timings: &'a Timings,
+    flags: &ProcMacroFlags,
+    sides: &HostSides,
+    top: usize,
+) -> ByKind<'a> {
     let classified: Vec<(&Unit, UnitKind)> = timings
         .units
         .iter()
-        .map(|u| (u, classify(u, flags)))
+        .map(|u| (u, classify_with_sides(u, flags, sides)))
         .collect();
     let critical: Vec<(&Unit, UnitKind)> = timings
         .critical_units()
         .into_iter()
-        .map(|u| (u, classify(u, flags)))
+        .map(|u| (u, classify_with_sides(u, flags, sides)))
         .collect();
     ByKind {
+        shared_with_host: shared_with_host(&classified, sides, top),
         build_seconds: timings.total(),
         totals: totals(&classified),
         slowest_build_scripts: slowest(
@@ -528,6 +688,151 @@ mod tests {
 
         let names: Vec<&str> = split.rebuilt.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["big"]);
+    }
+
+    fn graph(proc_macros: &[&str], roots: &[&str], edges: &[(&str, &str, &str)]) -> HostGraph {
+        let mut graph = HostGraph {
+            proc_macros: proc_macros.iter().map(|s| (*s).to_owned()).collect(),
+            roots: roots.iter().map(|s| (*s).to_owned()).collect(),
+            ..HostGraph::default()
+        };
+        for (from, to, kind) in edges {
+            graph
+                .edges
+                .entry((*from).to_owned())
+                .or_default()
+                .push(HostEdge {
+                    to: (*to).to_owned(),
+                    normal: kind.contains("normal"),
+                    build: kind.contains("build"),
+                });
+        }
+        graph
+    }
+
+    fn side(sides: &BTreeMap<String, Side>, id: &str) -> Option<Side> {
+        sides.get(id).copied()
+    }
+
+    #[test]
+    fn a_library_only_a_proc_macro_needs_is_host_only() {
+        let g = graph(
+            &["derive"],
+            &["app"],
+            &[
+                ("app", "derive", "normal"),
+                ("derive", "syn", "normal"),
+                ("syn", "quote", "normal"),
+            ],
+        );
+
+        let sides = host_sides(&g);
+
+        assert_eq!(side(&sides, "syn"), Some(Side::HostOnly));
+        assert_eq!(side(&sides, "quote"), Some(Side::HostOnly));
+        assert_eq!(side(&sides, "app"), None);
+    }
+
+    #[test]
+    fn a_library_normal_code_also_uses_is_shared_not_host_only() {
+        let g = graph(
+            &["derive"],
+            &["app"],
+            &[
+                ("app", "derive", "normal"),
+                ("app", "lib", "normal"),
+                ("derive", "syn", "normal"),
+                ("lib", "syn", "normal"),
+            ],
+        );
+
+        let sides = host_sides(&g);
+
+        assert_eq!(side(&sides, "syn"), Some(Side::Shared));
+        assert_eq!(side(&sides, "lib"), None);
+    }
+
+    #[test]
+    fn build_dependencies_and_what_they_need_are_host_only() {
+        let g = graph(
+            &[],
+            &["app"],
+            &[
+                ("app", "cc", "build"),
+                ("cc", "shlex", "normal"),
+                ("app", "lib", "normal"),
+            ],
+        );
+
+        let sides = host_sides(&g);
+
+        assert_eq!(side(&sides, "cc"), Some(Side::HostOnly));
+        assert_eq!(side(&sides, "shlex"), Some(Side::HostOnly));
+    }
+
+    #[test]
+    fn a_crate_that_is_both_a_dependency_and_a_build_dependency_is_shared() {
+        let g = graph(&[], &["app"], &[("app", "both", "normal build")]);
+
+        assert_eq!(side(&host_sides(&g), "both"), Some(Side::Shared));
+    }
+
+    #[test]
+    fn packages_nothing_reaches_are_not_listed_and_a_proc_macro_root_serves_the_host() {
+        let g = graph(
+            &["derive"],
+            &["derive", "other"],
+            &[("derive", "syn", "normal"), ("other", "dev_only", "")],
+        );
+
+        let sides = host_sides(&g);
+
+        assert_eq!(side(&sides, "syn"), Some(Side::HostOnly));
+        assert_eq!(side(&sides, "dev_only"), None);
+    }
+
+    #[test]
+    fn host_only_libraries_get_their_own_kind_and_shared_ones_are_listed() {
+        let t = timings(&[
+            unit(0, "syn", "todo", "", 2.0, &[]),
+            unit(1, "shared", "todo", "", 1.0, &[]),
+            unit(2, "plain", "todo", "", 4.0, &[]),
+        ]);
+        let flags = flags(&[("syn", false), ("shared", false), ("plain", false)]);
+        let sides: HostSides = [
+            (("syn".to_owned(), "1.0.0".to_owned()), Side::HostOnly),
+            (("shared".to_owned(), "1.0.0".to_owned()), Side::Shared),
+        ]
+        .into_iter()
+        .collect();
+
+        let split = by_kind_with_sides(&t, &flags, &sides, 5);
+        let plain = by_kind(&t, &flags, 5);
+
+        let host = split
+            .totals
+            .iter()
+            .find(|x| x.kind == UnitKind::HostDependency)
+            .unwrap();
+        let compile = split
+            .totals
+            .iter()
+            .find(|x| x.kind == UnitKind::Compile)
+            .unwrap();
+        assert!(close(host.seconds, 2.0) && close(compile.seconds, 5.0));
+        let shared: Vec<&str> = split
+            .shared_with_host
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(shared, ["shared"]);
+        assert!(
+            plain
+                .totals
+                .iter()
+                .all(|x| x.kind != UnitKind::HostDependency)
+        );
+        assert_eq!(plain.shared_with_host.len(), 0);
     }
 
     #[test]

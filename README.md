@@ -131,9 +131,27 @@ and no target of their own (so not build scripts, binaries or tests) count. Only
 non-host `--target` can produce this, which CI cannot reproduce; the detection is covered by
 unit tests on the report data.
 
-Limit: only units that are themselves build scripts or proc-macros are counted as such.
+By default only units that are themselves build scripts or proc-macros are counted as such:
 `syn`, `quote` and `proc-macro2` stay normal crates even when only proc-macros and build
-scripts depend on them, so the time of the proc-macro stack is split across kinds.
+scripts depend on them (a crate is counted as an ordinary dependency of the proc-macro or
+build script that needs it, as in any other command). Add **`--host-deps`** to separate
+them:
+
+```sh
+cargo bonsai time --by kind --host-deps
+```
+
+A library that only the host side needs (proc-macros, build dependencies, and whatever those
+pull in) gets its own `host dependency` row, in the totals and in the critical-path split.
+A library needed by both the host side and normal code (`syn` that a normal crate also uses)
+is **not** moved: it stays in `compile`, and a "shared with the host side" list names the
+biggest ones so their time is not double counted or silently attributed to one side.
+The sides come from `cargo metadata`'s own resolution (`[dependencies]` edges, `[build-dependencies]`
+edges, proc-macro targets; dev-dependencies are ignored), starting at the `-p` packages or the
+workspace's default members, so no resolver is reimplemented. Platform-specific dependencies
+are all counted, which can only make a library look shared rather than host-only. `--json`
+then has a `host_dependency` entry in `kinds` and `shared_with_host`. `--host-deps` needs
+`--by kind`; without it nothing changes.
 
 ## `report`: what does each dependency cost?
 

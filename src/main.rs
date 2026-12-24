@@ -66,6 +66,9 @@ enum Command {
         /// Group the time by what each unit is (build script / proc-macro / compile)
         #[arg(long, value_enum)]
         by: Option<TimeBy>,
+        /// With `--by kind`, count libraries only proc-macros and build scripts need (`syn`) as `host dependency`
+        #[arg(long, requires = "by")]
+        host_deps: bool,
         #[command(flatten)]
         options: TimeOptions,
     },
@@ -199,7 +202,12 @@ enum SizeBy {
 enum Outcome {
     Features(tree::Chain),
     Time(timings::Timings, usize, bool),
-    TimeByKind(timings::Timings, kinds::ProcMacroFlags, usize),
+    TimeByKind(
+        timings::Timings,
+        kinds::ProcMacroFlags,
+        kinds::HostSides,
+        usize,
+    ),
     Report(breakdown::Breakdown, Detail, usize),
     ReportWorkspace(Workspace<(breakdown::Breakdown, Detail)>, usize),
     Why(Vec<why_live::Chain>),
@@ -231,21 +239,37 @@ fn non_negative_seconds(text: &str) -> Result<f64, String> {
     }
 }
 
+/// `by_kind_with_host_deps` is `None` for the plain table, `Some(host_deps)` for `--by kind`.
 fn run_time(
     top: usize,
     sections: bool,
-    by: Option<TimeBy>,
+    by_kind_with_host_deps: Option<bool>,
     options: &TimeOptions,
 ) -> Result<Outcome, Box<dyn Error>> {
     // Cheap and able to fail on a bad `--manifest-path`: do it before the build.
-    let flags = by
-        .map(|TimeBy::Kind| cargo_metadata::proc_macros(&options.build))
+    let flags = by_kind_with_host_deps
+        .map(|_| cargo_metadata::proc_macros(&options.build))
         .transpose()?;
+    let sides = if by_kind_with_host_deps == Some(true) {
+        cargo_metadata::host_sides_of(&options.build)?
+    } else {
+        kinds::HostSides::new()
+    };
     let timings = timings::parse(&cargo_build::run(options)?)?;
     Ok(match flags {
-        Some(flags) => Outcome::TimeByKind(timings, flags, top),
+        Some(flags) => Outcome::TimeByKind(timings, flags, sides, top),
         None => Outcome::Time(timings, top, sections),
     })
+}
+
+fn run_features(
+    krate: &str,
+    feature: &str,
+    options: &TreeOptions,
+) -> Result<Outcome, Box<dyn Error>> {
+    let text = cargo_tree::run(krate, options)?;
+    let graph = tree::parse(&text)?;
+    Ok(Outcome::Features(tree::explain(&graph, krate, feature)?))
 }
 
 fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
@@ -254,17 +278,14 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             krate,
             feature,
             tree: options,
-        } => {
-            let text = cargo_tree::run(&krate, &options)?;
-            let graph = tree::parse(&text)?;
-            Ok(Outcome::Features(tree::explain(&graph, &krate, &feature)?))
-        }
+        } => run_features(&krate, &feature, &options),
         Command::Time {
             top,
             sections,
             by,
+            host_deps,
             options,
-        } => run_time(top, sections, by, &options),
+        } => run_time(top, sections, by.map(|TimeBy::Kind| host_deps), &options),
         Command::Report {
             top,
             bin,
@@ -614,11 +635,11 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
         (Outcome::Time(timings, top, true), false) => Ok(text::time_with_sections(timings, *top)),
         (Outcome::Time(timings, top, false), true) => json::time(timings, *top),
         (Outcome::Time(timings, top, true), true) => json::time_with_sections(timings, *top),
-        (Outcome::TimeByKind(timings, flags, top), false) => {
-            Ok(text::time_by_kind(&kinds::by_kind(timings, flags, *top)))
-        }
-        (Outcome::TimeByKind(timings, flags, top), true) => {
-            json::time_by_kind(&kinds::by_kind(timings, flags, *top))
+        (Outcome::TimeByKind(timings, flags, sides, top), false) => Ok(text::time_by_kind(
+            &kinds::by_kind_with_sides(timings, flags, sides, *top),
+        )),
+        (Outcome::TimeByKind(timings, flags, sides, top), true) => {
+            json::time_by_kind(&kinds::by_kind_with_sides(timings, flags, sides, *top))
         }
         (Outcome::Report(result, detail, top), false) => {
             Ok(text::report_with(result, *top, detail))
