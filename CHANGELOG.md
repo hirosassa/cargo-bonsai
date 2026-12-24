@@ -1,0 +1,80 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
+project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.2.0] - 2026-12-24
+
+### Added
+
+- `ablate`: build once per feature with that feature removed and report its marginal
+  cost in size, crates and build time. `--plan` lists the builds without running them.
+  (#3)
+- `unused`: list the features whose removal still builds and saves size or crates. (#7)
+- `suggest`: show the `Cargo.toml` edits that switch off each unused feature. Display
+  only; nothing is written. (#8)
+- `--workspace` for `ablate`, `unused`, `suggest` (#9) and `report` (#14): process every
+  workspace member in turn and group the output by member. The `--json` result is a
+  `members[]` wrapper around the existing per-package schema.
+- `ablate` / `unused` / `suggest` now show the features that other workspace members keep
+  enabled, so a reduction that would not survive feature unification is flagged. (#10)
+- `--dep-features` for `ablate`, `unused` and `suggest`: also measure the features
+  written on dependency declarations (`tokio = { features = ["full"] }`). The project is
+  copied to a temporary directory; your `Cargo.toml` is never modified. (#15, #16)
+- `versions`: list crates built in more than one version, who pulls in each version, and
+  how easy each is to unify. `--time` adds per-version compile time and an estimate of
+  what unifying would save. (#12, #13)
+- `diff <BASE.json> <HEAD.json>`: compare two `report --json` outputs.
+  `--fail-on-increase` with `--max-increase-bytes` / `--max-increase-seconds` gates CI on
+  growth. (#6)
+- `report --by module --depth N`: group symbol sizes by module path. `core`, `alloc` and
+  `compiler_builtins` get their own rows, which matters for `no_std` crates. (#1)
+- `report --duplicates`: rank monomorphization duplicates by instance count and total
+  size. (#1)
+- `report --by file`: attribute symbol sizes to source files using DWARF line tables
+  (Linux ELF and macOS `.dSYM`). (#4)
+- `time --sections`: split each unit's time into frontend, codegen and other sections.
+  (#2)
+- `time --by kind`: split build time into compile, build script compile, build script run
+  and proc-macro. Packages built more than once (for example with `--target`) are
+  reported separately. `--host-deps` also separates libraries reachable only from the
+  host side. (#17, #21, #24)
+- `report --kinds` and `versions --time --kinds`: add build script and proc-macro seconds
+  to the cost columns. (#23)
+
+### Fixed
+
+- Crates whose library name differs from the package name are now sized correctly. (#5)
+- Path normalization no longer drops a leading `..`. (#25)
+
+## [0.1.0] - 2026-12-22
+
+First release.
+
+### Added
+
+- `features <crate> <feature>`: explain why a feature is enabled by tracing the chain
+  back to its root cause, using `cargo tree` so that `-p`, `--features`, `--target` and
+  optional dependencies are resolved by cargo itself.
+- `time`: per-crate compile times from `cargo build --timings`, with the critical path
+  marked.
+- `why <symbol>`: show what keeps a symbol in the final binary, by relinking with the
+  linker's why-live output. Supported on macOS, and on Linux through the lld bundled with
+  rustc.
+- `report`: the cost of each direct dependency in time, size and crate count, both
+  exclusive (what removing it would save) and inclusive (shared crates included).
+- `--json` for every command.
+
+### Fixed
+
+- A feature's edge to itself is ignored when the crate appears in a single version, as
+  with `tokio = ["dep:tokio", "tokio/rt"]`.
+- Cargo colour output is disabled so escape codes never reach the parsed output.
+
+[Unreleased]: https://github.com/hirosassa/cargo-bonsai/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/hirosassa/cargo-bonsai/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/hirosassa/cargo-bonsai/releases/tag/v0.1.0

@@ -3,6 +3,8 @@
 A release is a tag push; CI does the rest (`.github/workflows/release.yaml`).
 
 1. Bump `version` in `Cargo.toml` (and run `cargo check` so `Cargo.lock` follows).
+   In `CHANGELOG.md`, turn `Unreleased` into the new version heading and update the
+   comparison links at the bottom.
 2. Commit, open a pull request, and merge it into `main`. CI must pass.
 3. Tag the merge commit and push the tag:
 
