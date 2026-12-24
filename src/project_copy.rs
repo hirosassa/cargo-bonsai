@@ -212,11 +212,14 @@ fn normalize(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
                 }
-            }
+                // `/..` is `/`; a relative path keeps the `..` it cannot resolve.
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(".."),
+            },
             other => out.push(other),
         }
     }
@@ -466,5 +469,93 @@ mod tests {
         assert_eq!(mapped, copy.root().join("app/Cargo.toml"));
         assert!(mapped.is_file());
         assert!(matches!(copy.path_of(dir.path()), Err(Error::Outside(_))));
+    }
+
+    #[test]
+    fn leading_parent_components_that_cannot_be_resolved_are_kept() {
+        assert_eq!(
+            normalize(Path::new("../../a/./b/../c")),
+            PathBuf::from("../../a/c")
+        );
+    }
+
+    #[test]
+    fn a_tracked_but_deleted_path_is_skipped_without_creating_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("out/gone.rs");
+
+        let copied = copy_entry(&dir.path().join("gone.rs"), &to).unwrap();
+
+        assert_eq!(copied, (0, 0));
+        assert!(!dir.path().join("out").exists());
+    }
+
+    #[test]
+    fn a_copied_directory_counts_its_files_and_leaves_nested_git_dirs_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("sub/a.txt"), "abc");
+        write(&dir.path().join("sub/deep/b.txt"), "de");
+        write(&dir.path().join("sub/.git/HEAD"), "ref");
+
+        let copied = copy_entry(&dir.path().join("sub"), &dir.path().join("copy")).unwrap();
+
+        assert_eq!(copied, (2, 5));
+        assert!(dir.path().join("copy/deep/b.txt").is_file());
+        assert!(!dir.path().join("copy/.git").exists());
+    }
+
+    #[test]
+    fn a_manifest_that_is_not_utf8_is_reported_as_such() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("Cargo.toml"), [0xff, 0xfe, 0x00]).unwrap();
+
+        let err = ProjectCopy::create(&root).unwrap_err();
+
+        assert!(
+            matches!(err, Error::NotUtf8(ref p) if p.ends_with("Cargo.toml")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_manifest_that_is_not_toml_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        write(&root.join("member/Cargo.toml"), "x = [");
+
+        let err = ProjectCopy::create(&root).unwrap_err();
+
+        assert!(
+            matches!(err, Error::Manifest { ref path, .. } if path.ends_with("member/Cargo.toml")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn parent_of_the_root_stays_the_root() {
+        assert_eq!(normalize(Path::new("/../a")), PathBuf::from("/a"));
+    }
+
+    #[test]
+    fn a_tracked_lock_is_listed_once_so_the_file_count_is_not_inflated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        write(&root.join("Cargo.toml"), "[package]\nname = \"p\"\n");
+        write(&root.join("Cargo.lock"), "# lock\n");
+        for args in [vec!["init", "-q"], vec!["add", "."]] {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let copy = ProjectCopy::create(&root).unwrap();
+
+        assert_eq!(copy.files, 2);
     }
 }

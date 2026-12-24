@@ -705,3 +705,28 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test code")]
+mod tests {
+    use super::non_negative_seconds;
+
+    #[test]
+    fn seconds_accept_zero_and_positive_values() {
+        assert_eq!(non_negative_seconds("0"), Ok(0.0));
+        assert_eq!(non_negative_seconds("1.5"), Ok(1.5));
+    }
+
+    #[test]
+    fn seconds_reject_negative_and_non_finite_values() {
+        for bad in ["-0.1", "NaN", "inf", "-inf"] {
+            let err = non_negative_seconds(bad).unwrap_err();
+            assert!(err.contains("finite"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn seconds_reject_text_that_is_not_a_number() {
+        assert!(non_negative_seconds("soon").is_err());
+    }
+}

@@ -227,3 +227,53 @@ fn read_dsym(exe: &Path) -> Result<Option<Vec<u8>>, io::Error> {
         _ => Ok(None),
     }
 }
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test code")]
+mod tests {
+    use super::*;
+
+    fn dwarf_dir(exe: &Path) -> PathBuf {
+        let dir = PathBuf::from(format!("{}.dSYM", exe.display())).join("Contents/Resources/DWARF");
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn no_dsym_bundle_means_no_separate_debug_info() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert_eq!(read_dsym(&dir.path().join("app")).unwrap(), None);
+    }
+
+    #[test]
+    fn the_dwarf_file_named_after_the_executable_wins_over_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("app");
+        let dwarf = dwarf_dir(&exe);
+        fs::write(dwarf.join("other"), b"other").unwrap();
+        fs::write(dwarf.join("app"), b"mine").unwrap();
+
+        assert_eq!(read_dsym(&exe).unwrap(), Some(b"mine".to_vec()));
+    }
+
+    #[test]
+    fn a_lone_dwarf_file_is_used_even_when_named_after_the_crate() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("my-app");
+        fs::write(dwarf_dir(&exe).join("my_app"), b"only").unwrap();
+
+        assert_eq!(read_dsym(&exe).unwrap(), Some(b"only".to_vec()));
+    }
+
+    #[test]
+    fn several_dwarf_files_with_no_match_are_not_guessed_between() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("app");
+        let dwarf = dwarf_dir(&exe);
+        fs::write(dwarf.join("a"), b"a").unwrap();
+        fs::write(dwarf.join("b"), b"b").unwrap();
+
+        assert_eq!(read_dsym(&exe).unwrap(), None);
+    }
+}
