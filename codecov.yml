@@ -1,0 +1,19 @@
+coverage:
+  status:
+    # Overall: fail when a change lowers coverage by more than 1 point against its base.
+    # A fixed number would either leave room to slip (the suite is near 98%) or fail
+    # unrelated changes.
+    project:
+      default:
+        target: auto
+        threshold: 1%
+    # Changed lines: lenient, since `?` propagation lines and OS-specific branches are
+    # not worth a test for the number's sake.
+    patch:
+      default:
+        target: 80%
+        threshold: 5%
+
+comment:
+  layout: "condensed_header, diff, files"
+  require_changes: true
