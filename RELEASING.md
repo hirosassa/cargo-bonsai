@@ -27,6 +27,17 @@ The workflow then:
 Publishing to crates.io cannot be undone (a version can only be yanked, never reused),
 so make sure the version and the commit are right before pushing the tag.
 
+## After the release
+
+The release notes that CI generates are only a list of pull requests. Once the workflow
+has finished, rewrite them as a short summary of the changes, based on the matching
+section of `CHANGELOG.md`: what was added, what was fixed, and anything that changes
+existing behaviour. Keep the full `CHANGELOG.md` section as the source of truth.
+
+```sh
+gh release edit vX.Y.Z --notes-file <file with the summary>
+```
+
 ## One-time setup
 
 Create a crates.io API token (scope `publish-new` for the first release, then
