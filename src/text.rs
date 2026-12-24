@@ -6,6 +6,7 @@ use crate::cost::Cost;
 use crate::detail::Detail;
 use crate::diff::{DependencyChange, Diff, Kind, Verdict, Violation};
 use crate::duplicates::{self, DuplicateCrate, Duplicates, Saving, Unify, VersionUse};
+use crate::kinds::{self, ByKind, KindTotal, UnitKind};
 use crate::lines::FileSizes;
 use crate::suggest::{self, Change, Suggestions};
 use crate::symbols;
@@ -89,6 +90,82 @@ fn render_time(timings: &Timings, top: usize, sections: bool) -> String {
         rows.concat(),
         timings.total(),
         path.join(" -> ")
+    )
+}
+
+fn kind_rows(totals: &[KindTotal], whole: f64) -> String {
+    let rows: Vec<String> = totals
+        .iter()
+        .map(|t| {
+            format!(
+                "{:<22}{:>6}  {:>8.2}s  {:>5.1}%\n",
+                t.kind.label(),
+                t.units,
+                t.seconds,
+                kinds::share(t.seconds, whole) * 100.0
+            )
+        })
+        .collect();
+    rows.concat()
+}
+
+fn unit_rows(units: &[(&Unit, UnitKind)]) -> String {
+    let rows: Vec<String> = units
+        .iter()
+        .map(|(u, _)| format!("  {:>6.2}s  {u}\n", u.duration))
+        .collect();
+    rows.concat()
+}
+
+fn slowest_rows(title: &str, units: &[(&Unit, UnitKind)]) -> String {
+    if units.is_empty() {
+        return String::new();
+    }
+    format!("\n{title}:\n{}", unit_rows(units))
+}
+
+/// Renders the build time split by what each unit is (compile, build script, proc-macro),
+/// the slowest build scripts and proc-macros, and how much of the critical path each kind holds.
+#[must_use]
+pub fn time_by_kind(split: &ByKind<'_>) -> String {
+    let total = split.total_seconds();
+    let critical = split.critical_seconds();
+    let macros: Vec<(&Unit, UnitKind)> = split
+        .slowest_proc_macros
+        .iter()
+        .map(|u| (*u, UnitKind::ProcMacro))
+        .collect();
+    let special: Vec<(&Unit, UnitKind)> = split
+        .critical_units
+        .iter()
+        .copied()
+        .filter(|(_, k)| {
+            matches!(
+                k,
+                UnitKind::BuildScriptCompile | UnitKind::BuildScriptRun | UnitKind::ProcMacro
+            )
+        })
+        .collect();
+    let on_path = unit_rows(&special);
+    let on_path = if on_path.is_empty() {
+        String::new()
+    } else {
+        format!("build scripts and proc-macros on the critical path:\n{on_path}")
+    };
+    format!(
+        "{:<22}{:>6}  {:>9}  {:>6}\n{}{:<22}{:>6}  {:>8.2}s\n{}{}\ncritical path ({critical:.2}s of unit time; share of that):\n{}{on_path}\nbuild took {:.2}s; unit times are wall-clock sums and overlap, so they exceed it\n",
+        "kind",
+        "units",
+        "seconds",
+        "share",
+        kind_rows(&split.totals, total),
+        "total",
+        split.totals.iter().map(|t| t.units).sum::<usize>(),
+        total,
+        slowest_rows("slowest build scripts", &split.slowest_build_scripts),
+        slowest_rows("slowest proc-macros", &macros),
+        kind_rows(&split.critical_totals, critical),
+        split.build_seconds,
     )
 }
 
@@ -975,6 +1052,66 @@ pub fn diff(diff: &Diff, verdict: Option<&Verdict>, top: usize) -> String {
 mod tests {
     use super::*;
     use crate::test_support::timings_of;
+
+    fn kind_sample() -> Timings {
+        timings_of(
+            r#"
+        {"i":0,"name":"bs","version":"1.0.0","mode":"run-custom-build","target":" build-script (run)","features":[],"start":0.0,"duration":1.0,"unblocked_units":[1],"unblocked_rmeta_units":[],"sections":null},
+        {"i":1,"name":"derive","version":"1.0.0","mode":"todo","target":"","features":[],"start":1.0,"duration":2.0,"unblocked_units":[2],"unblocked_rmeta_units":[],"sections":null},
+        {"i":2,"name":"app","version":"1.0.0","mode":"todo","target":"","features":[],"start":3.0,"duration":1.0,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null}
+    "#,
+        )
+    }
+
+    fn kind_flags() -> crate::kinds::ProcMacroFlags {
+        [("derive", true), ("app", false)]
+            .into_iter()
+            .map(|(n, p)| ((n.to_owned(), "1.0.0".to_owned()), p))
+            .collect()
+    }
+
+    #[test]
+    fn time_by_kind_is_pinned() {
+        let timings = kind_sample();
+        let split = kinds::by_kind(&timings, &kind_flags(), 5);
+
+        assert_eq!(
+            time_by_kind(&split),
+            "\
+kind                   units    seconds   share
+compile                    1      1.00s   25.0%
+build script compile       0      0.00s    0.0%
+build script run           1      1.00s   25.0%
+proc-macro                 1      2.00s   50.0%
+total                      3      4.00s
+
+slowest build scripts:
+    1.00s  bs v1.0.0 @ build-script (run)
+
+slowest proc-macros:
+    2.00s  derive v1.0.0
+
+critical path (4.00s of unit time; share of that):
+compile                    1      1.00s   25.0%
+build script compile       0      0.00s    0.0%
+build script run           1      1.00s   25.0%
+proc-macro                 1      2.00s   50.0%
+build scripts and proc-macros on the critical path:
+    1.00s  bs v1.0.0 @ build-script (run)
+    2.00s  derive v1.0.0
+
+build took 4.00s; unit times are wall-clock sums and overlap, so they exceed it
+"
+        );
+    }
+
+    #[test]
+    fn plain_time_output_has_no_kind_table() {
+        let out = time(&kind_sample(), 5);
+
+        assert!(!out.contains("proc-macro"), "{out}");
+        assert!(!out.contains("share"), "{out}");
+    }
 
     fn sample_suggestions() -> crate::suggest::Suggestions {
         use crate::ablate::Delta;

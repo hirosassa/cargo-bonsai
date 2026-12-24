@@ -12,6 +12,7 @@ use crate::dep_features::Place;
 use crate::detail::Detail;
 use crate::diff::{self, Diff, Kind, Verdict};
 use crate::duplicates::{self, Duplicates, Saving, Unify};
+use crate::kinds::{self, ByKind, KindTotal, UnitKind};
 use crate::suggest::{self, Suggestions};
 use crate::symbols;
 use crate::timings::Timings;
@@ -90,6 +91,99 @@ struct Time {
 /// Fails only if serialisation does.
 pub fn time(timings: &Timings, top: usize) -> Result<String, serde_json::Error> {
     render_time(timings, top, false)
+}
+
+#[derive(Serialize)]
+struct KindShare {
+    kind: &'static str,
+    units: usize,
+    seconds: f64,
+    /// Fraction (0 to 1) of the sum of all units' seconds in the same table.
+    share: f64,
+}
+
+#[derive(Serialize)]
+struct KindUnit {
+    name: String,
+    version: String,
+    kind: &'static str,
+    seconds: f64,
+    critical: bool,
+}
+
+#[derive(Serialize)]
+struct KindCriticalPath {
+    /// Sum of the durations of the units on the path.
+    seconds: f64,
+    by_kind: Vec<KindShare>,
+    units: Vec<KindUnit>,
+}
+
+#[derive(Serialize)]
+struct TimeByKind {
+    build_seconds: f64,
+    kinds: Vec<KindShare>,
+    slowest_build_scripts: Vec<KindUnit>,
+    slowest_proc_macros: Vec<KindUnit>,
+    critical_path: KindCriticalPath,
+    /// Units that are neither build scripts nor listed by `cargo metadata`.
+    unknown_units: usize,
+}
+
+fn kind_shares(totals: &[KindTotal], whole: f64) -> Vec<KindShare> {
+    totals
+        .iter()
+        .map(|t| KindShare {
+            kind: t.kind.id(),
+            units: t.units,
+            seconds: rounded(t.seconds),
+            share: rounded(kinds::share(t.seconds, whole)),
+        })
+        .collect()
+}
+
+/// The `time --by kind` result: seconds per kind of unit and what the critical path holds.
+///
+/// # Errors
+/// Fails only if serialisation does.
+pub fn time_by_kind(split: &ByKind<'_>) -> Result<String, serde_json::Error> {
+    let critical_index: Vec<usize> = split.critical_units.iter().map(|(u, _)| u.index).collect();
+    let unit = |u: &crate::timings::Unit, kind: UnitKind| KindUnit {
+        name: u.name.clone(),
+        version: u.version.clone(),
+        kind: kind.id(),
+        seconds: rounded(u.duration),
+        critical: critical_index.contains(&u.index),
+    };
+    to_string(&TimeByKind {
+        build_seconds: rounded(split.build_seconds),
+        kinds: kind_shares(&split.totals, split.total_seconds()),
+        slowest_build_scripts: split
+            .slowest_build_scripts
+            .iter()
+            .map(|(u, k)| unit(u, *k))
+            .collect(),
+        slowest_proc_macros: split
+            .slowest_proc_macros
+            .iter()
+            .map(|u| unit(u, UnitKind::ProcMacro))
+            .collect(),
+        critical_path: KindCriticalPath {
+            seconds: rounded(split.critical_seconds()),
+            by_kind: kind_shares(&split.critical_totals, split.critical_seconds()),
+            units: split
+                .critical_units
+                .iter()
+                .map(|(u, k)| unit(u, *k))
+                .collect(),
+        },
+        unknown_units: split
+            .totals
+            .iter()
+            .filter(|t| t.kind == UnitKind::Unknown)
+            .map(|t| t.units)
+            .sum(),
+    })
 }
 
 /// Like [`time`], with each unit's compiler phases added as `sections`.
@@ -1319,6 +1413,51 @@ mod tests {
                     {"name": "dep", "version": "2.0.0", "target": "", "features": ["x"], "seconds": 3.0, "critical": true},
                     {"name": "app", "version": "1.0.0", "target": "", "features": [], "seconds": 1.0, "critical": true}
                 ]
+            })
+        );
+    }
+
+    #[test]
+    fn time_by_kind_json_is_pinned() {
+        let timings = timings_of(
+            r#"
+        {"i":0,"name":"bs","version":"1.0.0","mode":"run-custom-build","target":" build-script (run)","features":[],"start":0.0,"duration":1.0,"unblocked_units":[1],"unblocked_rmeta_units":[],"sections":null},
+        {"i":1,"name":"derive","version":"1.0.0","mode":"todo","target":"","features":[],"start":1.0,"duration":2.0,"unblocked_units":[2],"unblocked_rmeta_units":[],"sections":null},
+        {"i":2,"name":"app","version":"1.0.0","mode":"todo","target":"","features":[],"start":3.0,"duration":1.0,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null}
+    "#,
+        );
+        let flags = [("derive", true), ("app", false)]
+            .into_iter()
+            .map(|(n, p)| ((n.to_owned(), "1.0.0".to_owned()), p))
+            .collect();
+
+        let value = parsed(&time_by_kind(&kinds::by_kind(&timings, &flags, 5)).unwrap());
+
+        let share = |kind: &str, units: u64, seconds: f64, share: f64| json!({"kind": kind, "units": units, "seconds": seconds, "share": share});
+        let unit = |name: &str, kind: &str, seconds: f64| json!({"name": name, "version": "1.0.0", "kind": kind, "seconds": seconds, "critical": true});
+        let by_kind = json!([
+            share("compile", 1, 1.0, 0.25),
+            share("build_script_compile", 0, 0.0, 0.0),
+            share("build_script_run", 1, 1.0, 0.25),
+            share("proc_macro", 1, 2.0, 0.5)
+        ]);
+        assert_eq!(
+            value,
+            json!({
+                "build_seconds": 4.0,
+                "kinds": by_kind,
+                "slowest_build_scripts": [unit("bs", "build_script_run", 1.0)],
+                "slowest_proc_macros": [unit("derive", "proc_macro", 2.0)],
+                "critical_path": {
+                    "seconds": 4.0,
+                    "by_kind": by_kind,
+                    "units": [
+                        unit("bs", "build_script_run", 1.0),
+                        unit("derive", "proc_macro", 2.0),
+                        unit("app", "compile", 1.0)
+                    ]
+                },
+                "unknown_units": 0
             })
         );
     }

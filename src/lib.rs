@@ -14,6 +14,7 @@ pub mod detail;
 pub mod diff;
 pub mod duplicates;
 pub mod json;
+pub mod kinds;
 pub mod lines;
 pub mod project_copy;
 pub mod suggest;

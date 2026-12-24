@@ -227,6 +227,46 @@ pub fn parse_lib_names(json: &str) -> Result<BTreeMap<String, String>, Error> {
         .collect())
 }
 
+#[derive(Deserialize)]
+struct VersionedTargets {
+    name: String,
+    version: String,
+    targets: Vec<Target>,
+}
+
+#[derive(Deserialize)]
+struct AllVersionedTargets {
+    packages: Vec<VersionedTargets>,
+}
+
+/// Every `(package name, version)` in `cargo metadata` output, mapped to whether the package
+/// is a proc-macro. The timings report does not say which units are proc-macros.
+///
+/// # Errors
+/// Fails when the output is unreadable.
+pub fn parse_proc_macros(json: &str) -> Result<BTreeMap<(String, String), bool>, Error> {
+    let metadata: AllVersionedTargets = serde_json::from_str(json)?;
+    Ok(metadata
+        .packages
+        .into_iter()
+        .map(|package| {
+            let proc_macro = package
+                .targets
+                .iter()
+                .any(|t| t.kind.iter().any(|k| k == "proc-macro"));
+            ((package.name, package.version), proc_macro)
+        })
+        .collect())
+}
+
+/// [`parse_proc_macros`] for the project of `build`.
+///
+/// # Errors
+/// Fails when cargo cannot be run or its output is unreadable.
+pub fn proc_macros(build: &BuildSelection) -> Result<BTreeMap<(String, String), bool>, Error> {
+    parse_proc_macros(&metadata_json(build, true)?)
+}
+
 /// Each package of `cargo metadata --no-deps` output (the workspace members) with the names
 /// of its binary targets.
 ///
@@ -274,6 +314,28 @@ mod tests {
         {"name":"a","features":{"default":["x"],"x":[]}},
         {"name":"b","features":{}}
     ]}"#;
+
+    #[test]
+    fn proc_macro_packages_are_flagged_by_name_and_version() {
+        let json = r#"{"packages":[
+            {"name":"derive-pkg","version":"1.0.0","targets":[{"name":"derive_pkg","kind":["proc-macro"]}]},
+            {"name":"plain","version":"0.3.1","targets":[{"name":"plain","kind":["lib"]},{"name":"t","kind":["test"]}]},
+            {"name":"plain","version":"0.2.0","targets":[{"name":"plain","kind":["lib"]}]}
+        ]}"#;
+
+        let flags = parse_proc_macros(json).unwrap();
+
+        assert_eq!(flags.len(), 3);
+        let flag = |name: &str, version: &str| flags.get(&(name.to_owned(), version.to_owned()));
+        assert_eq!(flag("derive-pkg", "1.0.0"), Some(&true));
+        assert_eq!(flag("plain", "0.3.1"), Some(&false));
+        assert_eq!(flag("plain", "0.2.0"), Some(&false));
+    }
+
+    #[test]
+    fn unreadable_metadata_is_an_error_for_proc_macros() {
+        assert!(parse_proc_macros("not json").is_err());
+    }
 
     #[test]
     fn a_lib_target_named_unlike_its_package_is_mapped_with_underscores() {

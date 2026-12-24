@@ -88,6 +88,44 @@ Add `--sections` to split each crate's time into the compiler phases cargo repor
 front-end or codegen bound. Units that report no phases (some build scripts) just show no
 split; the exact phase names depend on your cargo version.
 
+### `time --by kind`: build scripts and proc-macros
+
+A crate's time can hide what it is made of. `--by kind` splits the same units into normal
+compiles, build scripts (compiling `build.rs`, and running it) and proc-macros:
+
+```
+$ cargo bonsai time --by kind --top 3
+kind                   units    seconds   share
+compile                   53     19.00s   45.5%
+build script compile      11      2.76s    6.6%
+build script run          11     18.34s   44.0%
+proc-macro                 3      1.62s    3.9%
+total                     78     41.72s
+
+slowest build scripts:
+    2.96s  thiserror v2.0.21 @ build-script (run)
+...
+critical path (6.98s of unit time; share of that):
+compile                    3      3.84s   55.0%
+build script run           1      2.96s   42.4%
+...
+```
+
+The table sums wall-clock durations, which overlap, so it exceeds the build time. The
+critical-path table is the part that matters for the wait: its shares are of the durations
+of the units on the path, and it names the build scripts and proc-macros on it.
+Build scripts are recognised from the timings report; proc-macros are looked up in
+`cargo metadata` (the report lists them like any library), which is run before the build.
+A unit that is neither a build script nor in the metadata is counted on its own `unknown`
+row rather than as a compile. `--top` limits the build-script and proc-macro lists.
+`--by kind` cannot be combined with `--sections`, and `--json` gives a separate schema
+(`kinds`, `slowest_build_scripts`, `slowest_proc_macros`, `critical_path`); the default
+`time` output is unchanged.
+
+Limit: only units that are themselves build scripts or proc-macros are counted as such.
+`syn`, `quote` and `proc-macro2` stay normal crates even when only proc-macros and build
+scripts depend on them, so the time of the proc-macro stack is split across kinds.
+
 ## `report`: what does each dependency cost?
 
 ```
