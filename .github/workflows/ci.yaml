@@ -75,3 +75,37 @@ jobs:
 
       - name: Run the unit tests
         run: cargo test --locked --lib
+
+  # Coverage is a map of untested behavior, not a goal; the thresholds live in codecov.yml.
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install stable
+        run: |
+          rustup toolchain install stable --profile minimal --component llvm-tools-preview
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: coverage
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: taiki-e/install-action@v2.91.1
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Measure coverage
+        run: cargo llvm-cov --locked --lcov --output-path lcov.info
+
+      - uses: codecov/codecov-action@v7.1.1
+        with:
+          files: lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
+          # Without a token (or while Codecov is down) the upload must not fail the
+          # build; the coverage status itself is what gates the pull request.
+          fail_ci_if_error: false
