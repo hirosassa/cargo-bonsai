@@ -1,5 +1,10 @@
 # cargo-bonsai
 
+[![Crates.io](https://img.shields.io/crates/v/cargo-bonsai.svg)](https://crates.io/crates/cargo-bonsai)
+[![Documentation](https://docs.rs/cargo-bonsai/badge.svg)](https://docs.rs/cargo-bonsai)
+[![build](https://github.com/hirosassa/cargo-bonsai/actions/workflows/ci.yaml/badge.svg?branch=main)](https://github.com/hirosassa/cargo-bonsai/actions/workflows/ci.yaml)
+[![codecov](https://codecov.io/gh/hirosassa/cargo-bonsai/branch/main/graph/badge.svg)](https://codecov.io/gh/hirosassa/cargo-bonsai)
+
 Explain why features, crates and symbols stay in your Rust build, so you know what to
 prune to cut **build time** and **binary size**.
 
