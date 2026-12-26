@@ -1437,7 +1437,11 @@ struct TunePlan {
 /// # Errors
 /// Fails only if serialisation does.
 pub fn tune_plan(plan: &crate::tune::Plan) -> Result<String, serde_json::Error> {
-    to_string(&TunePlan {
+    to_string(&tune_plan_report(plan))
+}
+
+fn tune_plan_report(plan: &crate::tune::Plan) -> TunePlan {
+    TunePlan {
         profile: plan.profile.clone(),
         builds: plan
             .builds
@@ -1447,7 +1451,7 @@ pub fn tune_plan(plan: &crate::tune::Plan) -> Result<String, serde_json::Error> 
                 command: b.command.clone(),
             })
             .collect(),
-    })
+    }
 }
 
 /// What one setting changed; the changes are `null` when the build failed.
@@ -1473,7 +1477,11 @@ struct Tune {
 /// # Errors
 /// Fails only if serialisation does.
 pub fn tune(result: &crate::tune::Tuning) -> Result<String, serde_json::Error> {
-    to_string(&Tune {
+    to_string(&tune_report(result))
+}
+
+fn tune_report(result: &crate::tune::Tuning) -> Tune {
+    Tune {
         profile: result.profile.clone(),
         baseline_bytes: result.baseline.bytes,
         baseline_seconds: rounded(result.baseline.seconds),
@@ -1498,7 +1506,27 @@ pub fn tune(result: &crate::tune::Tuning) -> Result<String, serde_json::Error> {
                 }
             })
             .collect(),
-    })
+    }
+}
+
+/// `tune --plan --workspace`: the plan of each member.
+///
+/// # Errors
+/// Fails only if serialisation does.
+pub fn tune_plan_workspace(
+    workspace: &Workspace<crate::tune::Plan>,
+) -> Result<String, serde_json::Error> {
+    to_string(&workspace_report(workspace, tune_plan_report))
+}
+
+/// `tune --workspace`: the tuning of each member.
+///
+/// # Errors
+/// Fails only if serialisation does.
+pub fn tune_workspace(
+    workspace: &Workspace<crate::tune::Tuning>,
+) -> Result<String, serde_json::Error> {
+    to_string(&workspace_report(workspace, tune_report))
 }
 
 #[cfg(test)]
@@ -1594,6 +1622,40 @@ mod tests {
         assert_eq!(members[1]["package"], "empty");
         assert_eq!(members[1]["result"], Value::Null);
         assert_eq!(members[1]["skipped"], "no enabled feature to remove");
+    }
+
+    #[test]
+    fn a_tune_workspace_report_keeps_the_single_package_result_inside() {
+        use crate::workspace::Member;
+        let tuning = crate::tune::Tuning {
+            profile: "release".to_owned(),
+            baseline: crate::tune::Measurement {
+                bytes: Some(100),
+                seconds: 1.0,
+            },
+            rows: Vec::new(),
+        };
+        let single: Value = serde_json::from_str(&tune(&tuning).unwrap()).unwrap();
+        let workspace = Workspace {
+            members: vec![
+                Member {
+                    package: "app".to_owned(),
+                    status: Status::Done(tuning),
+                },
+                Member {
+                    package: "lib".to_owned(),
+                    status: Status::Skipped("builds no binary".to_owned()),
+                },
+            ],
+        };
+
+        let value: Value = serde_json::from_str(&tune_workspace(&workspace).unwrap()).unwrap();
+
+        let members = value["members"].as_array().unwrap();
+        assert_eq!(members[0]["package"], "app");
+        assert_eq!(members[0]["result"], single);
+        assert_eq!(members[1]["result"], Value::Null);
+        assert_eq!(members[1]["skipped"], "builds no binary");
     }
 
     #[test]
