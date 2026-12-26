@@ -17,6 +17,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   crate took no time. `time --parallelism`: concurrency over the build, thread
   utilization, the longest idle stretches and whether the build is CPU-bound or limited by
   the dependency chain. Both are opt-in; the default `time` output and JSON are unchanged.
+- `time --cmd check|test`: take the timings from `cargo check` (metadata-only units) or
+  `cargo test --no-run` (test targets get their own units) instead of `cargo build`.
+  Opt-in; the default is `build` and the output is unchanged.
 
 ## [0.2.0] - 2026-12-24
 

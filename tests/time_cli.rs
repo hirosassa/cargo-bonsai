@@ -164,3 +164,106 @@ fn sections_break_a_single_crate_down_into_frontend_and_codegen() {
         "{names:?}"
     );
 }
+
+/// A library with a dependency, a binary and an integration test, so each command has its own
+/// kind of unit.
+fn project_with_bin_and_test(root: &std::path::Path) -> std::path::PathBuf {
+    write(&root.join("dep/Cargo.toml"), &manifest("dep", "0.2.0", ""));
+    write(&root.join("dep/src/lib.rs"), "pub fn f() {}\n");
+    write(
+        &root.join("app/Cargo.toml"),
+        &manifest(
+            "app",
+            "0.1.0",
+            "\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        ),
+    );
+    write(&root.join("app/src/lib.rs"), "pub fn g() { dep::f() }\n");
+    write(&root.join("app/src/main.rs"), "fn main() { app::g() }\n");
+    write(
+        &root.join("app/tests/it.rs"),
+        "#[test]\nfn runs() { app::g() }\n",
+    );
+    root.join("app/Cargo.toml")
+}
+
+fn time_with_cmd(cmd: Option<&str>, args: &[&str]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = project_with_bin_and_test(dir.path());
+    let mut command = bonsai();
+    command.arg("time");
+    if let Some(cmd) = cmd {
+        command.args(["--cmd", cmd]);
+    }
+    let out = command
+        .args(args)
+        .arg("--manifest-path")
+        .arg(manifest_path)
+        .output()
+        .unwrap();
+    success_stdout(&out)
+}
+
+#[test]
+fn cmd_check_lists_the_metadata_only_units() {
+    let stdout = time_with_cmd(Some("check"), &[]);
+
+    assert!(stdout.contains("dep v0.2.0"), "{stdout}");
+    assert!(
+        stdout.contains("app v0.1.0 @ app \"bin\" (check)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("(test)"), "{stdout}");
+}
+
+#[test]
+fn cmd_test_adds_the_test_targets() {
+    let stdout = time_with_cmd(Some("test"), &[]);
+
+    assert!(stdout.contains("@ it \"test\" (test)"), "{stdout}");
+    assert!(stdout.contains("@ app \"lib\" (test)"), "{stdout}");
+    assert!(stdout.contains("dep v0.2.0"), "{stdout}");
+}
+
+#[test]
+fn cmd_defaults_to_build_and_leaves_the_output_shape_alone() {
+    let default = time_with_cmd(None, &[]);
+    let build = time_with_cmd(Some("build"), &[]);
+
+    for stdout in [&default, &build] {
+        assert!(stdout.contains("app v0.1.0 @ app \"bin\""), "{stdout}");
+        assert!(
+            !stdout.contains("(check)") && !stdout.contains("(test)"),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
+fn cmd_works_with_the_other_time_views() {
+    let stdout = time_with_cmd(Some("check"), &["--parallelism"]);
+    assert!(stdout.contains("average"), "{stdout}");
+
+    let stdout = time_with_cmd(Some("check"), &["--by", "kind"]);
+    assert!(stdout.contains("compile"), "{stdout}");
+
+    let stdout = time_with_cmd(Some("test"), &["--what-if", "dep"]);
+    assert!(stdout.contains("what if `dep` took no time"), "{stdout}");
+}
+
+#[test]
+fn a_failing_check_names_cargo_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(&root.join("app/Cargo.toml"), &manifest("app", "0.1.0", ""));
+    write(&root.join("app/src/lib.rs"), "this is not rust\n");
+
+    let out = bonsai()
+        .args(["time", "--cmd", "check", "--manifest-path"])
+        .arg(root.join("app/Cargo.toml"))
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("`cargo check` failed"));
+}

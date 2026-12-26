@@ -192,6 +192,9 @@ struct TimeShow {
     /// Instead of the table, show how many units ran at once, how busy the threads were and where the build sat idle
     #[arg(long, conflicts_with_all = ["sections", "by"])]
     parallelism: bool,
+    /// Which cargo command to take the timings from: `check` shows metadata-only units, `test` adds the test targets
+    #[arg(long, value_enum, default_value_t)]
+    cmd: cargo_build::BuildCmd,
 }
 
 /// How `time` groups the units.
@@ -278,7 +281,7 @@ fn run_time(show: &TimeShow, options: &TimeOptions) -> Result<Outcome, Box<dyn E
     } else {
         kinds::HostSides::new()
     };
-    let timings = timings::parse(&cargo_build::run(options)?)?;
+    let timings = timings::parse(&cargo_build::run_cmd(options, show.cmd)?)?;
     if show.what_if.is_some() || show.parallelism {
         let what_if = show
             .what_if
