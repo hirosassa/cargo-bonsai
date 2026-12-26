@@ -45,14 +45,8 @@ fn what_if_names_the_crate_and_both_chains_instead_of_the_table() {
         stdout.contains("what if `dep@0.2` took no time (1 unit set to zero)?"),
         "{stdout}"
     );
-    assert!(
-        stdout.contains("before: dep v0.2.0 -> app v0.1.0"),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("after:  dep v0.2.0 -> app v0.1.0"),
-        "{stdout}"
-    );
+    // The chain shapes depend on wall-clock timings of a real build, so they are
+    // checked with fixed timings in whatif.rs and text.rs instead.
     assert!(stdout.contains("not a promise"), "{stdout}");
     assert!(!stdout.contains("build took"), "{stdout}");
 }
