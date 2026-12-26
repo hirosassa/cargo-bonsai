@@ -17,12 +17,14 @@ use cargo_bonsai::duplicates;
 use cargo_bonsai::json;
 use cargo_bonsai::kinds::{self, KindSeconds};
 use cargo_bonsai::lines;
+use cargo_bonsai::parallelism;
 use cargo_bonsai::suggest;
 use cargo_bonsai::symbols;
 use cargo_bonsai::text;
 use cargo_bonsai::timings;
 use cargo_bonsai::tree;
 use cargo_bonsai::unused;
+use cargo_bonsai::whatif;
 use cargo_bonsai::why_live;
 use cargo_bonsai::workspace::{self, Member, Status, Workspace};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -57,18 +59,8 @@ enum Command {
     },
     /// Show per-crate compile times of a clean build
     Time {
-        /// How many of the slowest crates to list
-        #[arg(long, default_value_t = 20)]
-        top: usize,
-        /// Also split each crate's time into compiler phases (frontend, codegen, ...)
-        #[arg(long, conflicts_with = "by")]
-        sections: bool,
-        /// Group the time by what each unit is (build script / proc-macro / compile)
-        #[arg(long, value_enum)]
-        by: Option<TimeBy>,
-        /// With `--by kind`, count libraries only proc-macros and build scripts need (`syn`) as `host dependency`
-        #[arg(long, requires = "by")]
-        host_deps: bool,
+        #[command(flatten)]
+        show: TimeShow,
         #[command(flatten)]
         options: TimeOptions,
     },
@@ -179,6 +171,29 @@ struct VersionsArgs {
     build: BuildSelection,
 }
 
+/// What `time` shows. `--what-if` and `--parallelism` are opt-in analyses that replace the table.
+#[derive(Args)]
+struct TimeShow {
+    /// How many of the slowest crates to list
+    #[arg(long, default_value_t = 20)]
+    top: usize,
+    /// Also split each crate's time into compiler phases (frontend, codegen, ...)
+    #[arg(long, conflicts_with = "by")]
+    sections: bool,
+    /// Group the time by what each unit is (build script / proc-macro / compile)
+    #[arg(long, value_enum)]
+    by: Option<TimeBy>,
+    /// With `--by kind`, count libraries only proc-macros and build scripts need (`syn`) as `host dependency`
+    #[arg(long, requires = "by")]
+    host_deps: bool,
+    /// Instead of the table, show how much shorter the longest dependency chain gets if CRATE (or `name@version`) took no time
+    #[arg(long, value_name = "CRATE", conflicts_with_all = ["sections", "by"])]
+    what_if: Option<String>,
+    /// Instead of the table, show how many units ran at once, how busy the threads were and where the build sat idle
+    #[arg(long, conflicts_with_all = ["sections", "by"])]
+    parallelism: bool,
+}
+
 /// How `time` groups the units.
 #[derive(Clone, Copy, ValueEnum)]
 enum TimeBy {
@@ -204,6 +219,11 @@ enum SizeBy {
 enum Outcome {
     Features(tree::Chain),
     Time(timings::Timings, usize, bool),
+    TimeAnalysis(
+        timings::Timings,
+        Option<whatif::WhatIf>,
+        Option<parallelism::Parallelism>,
+    ),
     TimeByKind(
         timings::Timings,
         kinds::ProcMacroFlags,
@@ -241,13 +261,14 @@ fn non_negative_seconds(text: &str) -> Result<f64, String> {
     }
 }
 
-/// `by_kind_with_host_deps` is `None` for the plain table, `Some(host_deps)` for `--by kind`.
-fn run_time(
-    top: usize,
-    sections: bool,
-    by_kind_with_host_deps: Option<bool>,
-    options: &TimeOptions,
-) -> Result<Outcome, Box<dyn Error>> {
+/// What a build can use when `-j` is not given.
+fn default_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+}
+
+fn run_time(show: &TimeShow, options: &TimeOptions) -> Result<Outcome, Box<dyn Error>> {
+    // `None` for the plain table, `Some(host_deps)` for `--by kind`.
+    let by_kind_with_host_deps = show.by.map(|TimeBy::Kind| show.host_deps);
     // Cheap and able to fail on a bad `--manifest-path`: do it before the build.
     let flags = by_kind_with_host_deps
         .map(|_| cargo_metadata::proc_macros(&options.build))
@@ -258,9 +279,27 @@ fn run_time(
         kinds::HostSides::new()
     };
     let timings = timings::parse(&cargo_build::run(options)?)?;
+    if show.what_if.is_some() || show.parallelism {
+        let what_if = show
+            .what_if
+            .as_deref()
+            .map(|spec| whatif::what_if(&timings, spec))
+            .transpose()?;
+        let threads = options.jobs.map_or_else(default_threads, |j| {
+            usize::try_from(j).unwrap_or(usize::MAX)
+        });
+        let measured = show
+            .parallelism
+            .then(|| {
+                parallelism::measure(&timings, threads, show.top)
+                    .ok_or("no unit took any time, so there is no parallelism to measure")
+            })
+            .transpose()?;
+        return Ok(Outcome::TimeAnalysis(timings, what_if, measured));
+    }
     Ok(match flags {
-        Some(flags) => Outcome::TimeByKind(timings, flags, sides, top),
-        None => Outcome::Time(timings, top, sections),
+        Some(flags) => Outcome::TimeByKind(timings, flags, sides, show.top),
+        None => Outcome::Time(timings, show.top, show.sections),
     })
 }
 
@@ -281,13 +320,7 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             feature,
             tree: options,
         } => run_features(&krate, &feature, &options),
-        Command::Time {
-            top,
-            sections,
-            by,
-            host_deps,
-            options,
-        } => run_time(top, sections, by.map(|TimeBy::Kind| host_deps), &options),
+        Command::Time { show, options } => run_time(&show, &options),
         Command::Report {
             top,
             bin,
@@ -641,6 +674,14 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
         (Outcome::Time(timings, top, true), false) => Ok(text::time_with_sections(timings, *top)),
         (Outcome::Time(timings, top, false), true) => json::time(timings, *top),
         (Outcome::Time(timings, top, true), true) => json::time_with_sections(timings, *top),
+        (Outcome::TimeAnalysis(timings, what_if, measured), false) => Ok(text::time_analysis(
+            timings,
+            what_if.as_ref(),
+            measured.as_ref(),
+        )),
+        (Outcome::TimeAnalysis(timings, what_if, measured), true) => {
+            json::time_analysis(timings, what_if.as_ref(), measured.as_ref())
+        }
         (Outcome::TimeByKind(timings, flags, sides, top), false) => Ok(text::time_by_kind(
             &kinds::by_kind_with_sides(timings, flags, sides, *top),
         )),

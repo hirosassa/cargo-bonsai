@@ -11,6 +11,8 @@ prune to cut **build time** and **binary size**.
 ```
 cargo bonsai features <crate> <feature>   why is this feature enabled?
 cargo bonsai time                         which crates take the longest to compile?
+cargo bonsai time --what-if <crate>       how much shorter would the build get without it?
+cargo bonsai time --parallelism           were the threads busy, or waiting on dependencies?
 cargo bonsai report                       what does each direct dependency cost?
 cargo bonsai why <symbol>                 what keeps this symbol in the binary?
 cargo bonsai ablate -p <crate>            what does each feature of a crate cost?
@@ -92,6 +94,38 @@ Add `--sections` to split each crate's time into the compiler phases cargo repor
 (typically `frontend` and `codegen`), e.g. to tell whether a crate without dependencies is
 front-end or codegen bound. Units that report no phases (some build scripts) just show no
 split; the exact phase names depend on your cargo version.
+
+### `time --what-if` and `time --parallelism`: would it help?
+
+`--what-if <crate>` answers "how much shorter would the build get if this crate took no
+time?" It recomputes the longest dependency chain with every unit of the crate (a name, or
+`name@version`, where the version may be partial as in cargo: `syn@2` matches `2.0.117`)
+set to zero seconds, and shows the chain before and after:
+
+```
+$ cargo bonsai time --what-if syn
+what if `syn` took no time (2 units set to zero)?
+  longest dependency chain: 14.20s -> 11.85s (saves 2.35s)
+  before: ... -> syn v2.0.117 -> serde_derive v1.0.228 -> ... -> app v0.1.0
+  after:  ... -> tokio v1.52.0 -> ... -> app v0.1.0
+```
+
+A crate that appears in several units (host and target, build script and library) has all
+of them zeroed, and the count is shown. A crate that is not in the build is an error. A
+crate off the longest chain saves 0.00s: another chain takes over.
+
+`--parallelism` shows how many units ran at once, from the units' start times and
+durations: the average, the peak, the seconds spent at each level, how busy the threads
+were (`--jobs`, or the machine's parallelism when it is not given), the `--top` longest
+stretches with at most one unit running, and a one-line verdict. A build is called CPU-bound when
+the threads were at least 80% busy on average, and limited by the dependency chain otherwise.
+
+Both are opt-in and replace the table (they can be given together); `time` without them is
+unchanged. They cannot be combined with `--sections` or `--by`. With `--json` they have
+their own schema (`what_if` and `parallelism`, each present only when asked for) and the
+default `time` schema is not touched. The chain is computed from the dependency edges
+alone, as if there were threads to spare, so its "before" is not the observed
+critical path (shown by plain `time`) and the saving is a rough guide, not a promise.
 
 ### `time --by kind`: build scripts and proc-macros
 
@@ -590,6 +624,11 @@ cargo bonsai --json report --release | jq '.dependencies[0]'
   example `serde_yml`, whose library is `serde_yaml`).
 - Times are wall-clock sums over units that run in parallel: a guide to where to look,
   not a promise of how much faster a build will get.
+- `time --what-if` ignores the number of threads (it follows dependency edges only), so a
+  crate it says would save time may save less on a machine that is already saturated;
+  `time --parallelism` says which case you are in. The 80% line for "CPU-bound" is a rule
+  of thumb, and the thread count is `--jobs` or the machine's parallelism, not cargo's
+  `build.jobs` / `CARGO_BUILD_JOBS`, so pass `--jobs` when those are set. An unknown crate is only noticed after the build has run.
 - A debug build is the default. Pass `--release` when the sizes matter.
 - `--by file` reads line tables from the ELF on Linux and from a `.dSYM` on macOS; other
   platforms are not supported. Data (statics, strings) has no line entry, so it is listed

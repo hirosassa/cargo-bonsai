@@ -198,7 +198,14 @@ fn version_matches(package_line: &str, wanted: &str) -> bool {
         .split_whitespace()
         .nth(1)
         .and_then(|token| token.strip_prefix('v'))
-        .and_then(|actual| actual.strip_prefix(wanted))
+        .is_some_and(|actual| version_has_prefix(actual, wanted))
+}
+
+/// Whether `actual` starts with `wanted` on a component boundary, as in cargo: `0.3` matches
+/// `0.3.5` and `0.3.5-rc.1` but not `0.30.1`.
+pub(crate) fn version_has_prefix(actual: &str, wanted: &str) -> bool {
+    actual
+        .strip_prefix(wanted)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-', '+']))
 }
 

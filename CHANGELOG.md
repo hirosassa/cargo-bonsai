@@ -13,6 +13,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   debug info and everything no section covers as their own rows so the table adds up to
   the file size, and hints about `panic`, `strip` and `debug` when unwind tables or debug
   info are large. Opt-in; the default text and JSON are unchanged.
+- `time --what-if <crate>`: how much shorter the longest dependency chain gets if the
+  crate took no time. `time --parallelism`: concurrency over the build, thread
+  utilization, the longest idle stretches and whether the build is CPU-bound or limited by
+  the dependency chain. Both are opt-in; the default `time` output and JSON are unchanged.
 
 ## [0.2.0] - 2026-12-24
 
