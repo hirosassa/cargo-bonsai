@@ -425,8 +425,14 @@ and `--offline`; `--profile` names the profile (default `release`).
 - Settings are tried one at a time; their effects do not simply add up.
 - A setting that does not build (e.g. `panic = "abort"` with a crate that needs unwinding)
   becomes a `build failed` row and the run goes on. A failing baseline stops it.
-- Not covered: per-package `[profile.*.package]` overrides, custom values for the keys, and
-  `--workspace`. `--json` has `profile`, `baseline_bytes`, `baseline_seconds` and `rows[]`
+- `--workspace` tunes every member in turn, under a `== <member> ==` heading (9 full builds
+  each, so use `--plan --workspace` first). A member that builds no binary or several is
+  left out with the reason shown (`--bin` cannot be chosen per member: use `-p` and `--bin`).
+  A failing baseline stops the whole run. It cannot be combined with `-p` or `--bin`; with
+  `--json` the output is `{"members": [{"package", "result", "skipped"}]}` and each `result`
+  is what `tune --json` prints for that package.
+- Not covered: per-package `[profile.*.package]` overrides and custom values for the keys.
+  `--json` has `profile`, `baseline_bytes`, `baseline_seconds` and `rows[]`
   (`setting`, `size_change_bytes`, `time_change_seconds`, `build_failed`).
 
 ## `--dep-features`: features written on a dependency

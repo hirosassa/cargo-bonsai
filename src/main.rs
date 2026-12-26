@@ -275,6 +275,8 @@ enum Outcome {
     SuggestWorkspace(Workspace<suggest::Suggestions>),
     Tune(tune::Tuning),
     TunePlan(tune::Plan),
+    TuneWorkspace(Workspace<tune::Tuning>),
+    TunePlanWorkspace(Workspace<tune::Plan>),
     Diff(diff::Diff, Option<diff::Verdict>, usize, bool),
     Versions(duplicates::Duplicates, usize),
 }
@@ -434,6 +436,12 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             let ablation = ablate::run(&options, &mut report_progress)?;
             Ok(Outcome::Suggest(suggest_for(&options, None, ablation)?))
         }
+        Command::Tune { options } if options.plan && options.workspace => {
+            Ok(Outcome::TunePlanWorkspace(tune::plan_workspace(&options)?))
+        }
+        Command::Tune { options } if options.workspace => Ok(Outcome::TuneWorkspace(
+            tune::run_workspace(&options, &mut report_progress)?,
+        )),
         Command::Tune { options } if options.plan => Ok(Outcome::TunePlan(tune::plan(&options)?)),
         Command::Tune { options } => Ok(Outcome::Tune(tune::run(&options, &mut report_progress)?)),
         Command::Diff {
@@ -778,6 +786,10 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
         (Outcome::Tune(result), true) => json::tune(result),
         (Outcome::TunePlan(plan), false) => Ok(text::tune_plan(plan)),
         (Outcome::TunePlan(plan), true) => json::tune_plan(plan),
+        (Outcome::TuneWorkspace(result), false) => Ok(text::tune_workspace(result)),
+        (Outcome::TuneWorkspace(result), true) => json::tune_workspace(result),
+        (Outcome::TunePlanWorkspace(plan), false) => Ok(text::tune_plan_workspace(plan)),
+        (Outcome::TunePlanWorkspace(plan), true) => json::tune_plan_workspace(plan),
         (Outcome::Diff(result, verdict, top, false), false) => {
             Ok(text::diff(result, verdict.as_ref(), *top))
         }

@@ -459,24 +459,33 @@ fn per_member<T>(workspace: &Workspace<T>, render: impl Fn(&T) -> String) -> Str
         .join("\n")
 }
 
-/// Renders the builds `ablate --plan --workspace` would run, member by member.
-#[must_use]
-pub fn ablate_plan_workspace(workspace: &Workspace<Plan>) -> String {
+/// Renders each member's plan, then the builds they add up to across the members that run.
+fn plan_per_member<T>(
+    workspace: &Workspace<T>,
+    build_count: impl Fn(&T) -> usize,
+    render: impl Fn(&T) -> String,
+) -> String {
     let (builds, members) =
         workspace
             .members
             .iter()
             .fold((0_usize, 0_usize), |(builds, members), m| match &m.status {
                 Status::Done(plan) => (
-                    builds.saturating_add(plan.builds.len()),
+                    builds.saturating_add(build_count(plan)),
                     members.saturating_add(1),
                 ),
                 Status::Skipped(_) => (builds, members),
             });
     format!(
         "{}\n{builds} builds across {members} members (nothing was built).\n",
-        per_member(workspace, ablate_plan)
+        per_member(workspace, render)
     )
+}
+
+/// Renders the builds `ablate --plan --workspace` would run, member by member.
+#[must_use]
+pub fn ablate_plan_workspace(workspace: &Workspace<Plan>) -> String {
+    plan_per_member(workspace, |plan| plan.builds.len(), ablate_plan)
 }
 
 /// Renders `ablate` for every member of the workspace.
@@ -1395,6 +1404,18 @@ pub fn tune(result: &crate::tune::Tuning) -> String {
     out
 }
 
+/// Renders `tune` for every member of the workspace.
+#[must_use]
+pub fn tune_workspace(workspace: &Workspace<crate::tune::Tuning>) -> String {
+    per_member(workspace, tune)
+}
+
+/// Renders the builds `tune --plan --workspace` would run, member by member.
+#[must_use]
+pub fn tune_plan_workspace(workspace: &Workspace<crate::tune::Plan>) -> String {
+    plan_per_member(workspace, |plan| plan.builds.len(), tune_plan)
+}
+
 fn markdown_dependencies(lines: &mut Vec<String>, diff: &Diff, top: usize) {
     let sized = diff.sizes_comparable;
     if diff.changes.is_empty() {
@@ -1746,6 +1767,51 @@ build took 4.00s; unit times are wall-clock sums and overlap, so they exceed it
 
         assert!(
             out.ends_with("3 builds across 2 members (nothing was built).\n"),
+            "{out}"
+        );
+    }
+
+    fn tune_plan_of(builds: usize) -> crate::tune::Plan {
+        crate::tune::Plan {
+            profile: "release".to_owned(),
+            builds: (0..builds)
+                .map(|_| crate::tune::PlannedBuild {
+                    setting: None,
+                    command: "cargo build".to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_tune_workspace_plan_totals_the_builds_of_the_members_that_run() {
+        use crate::workspace::Member;
+        let workspace = Workspace {
+            members: vec![
+                Member {
+                    package: "a".to_owned(),
+                    status: Status::Done(tune_plan_of(9)),
+                },
+                Member {
+                    package: "lib".to_owned(),
+                    status: Status::Skipped("builds no binary".to_owned()),
+                },
+                Member {
+                    package: "c".to_owned(),
+                    status: Status::Done(tune_plan_of(9)),
+                },
+            ],
+        };
+
+        let out = tune_plan_workspace(&workspace);
+
+        assert!(out.starts_with("== a ==\n"), "{out}");
+        assert!(
+            out.contains("== lib ==\nskipped: builds no binary\n"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("18 builds across 2 members (nothing was built).\n"),
             "{out}"
         );
     }

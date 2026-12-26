@@ -12,6 +12,8 @@ use crate::ablate::first_line;
 use crate::cargo_args::{BuildSelection, cargo, clean_build};
 use crate::cargo_build::BuildError;
 use crate::cargo_messages;
+use crate::cargo_metadata;
+use crate::workspace::{Member, Status, Workspace};
 
 /// One profile key set to one value, as it is written in `Cargo.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +84,8 @@ pub enum Error {
     Baseline(#[source] BuildError),
     #[error("a size difference does not fit in 64 bits")]
     Overflow,
+    #[error(transparent)]
+    Metadata(#[from] cargo_metadata::Error),
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -100,6 +104,9 @@ pub struct TuneOptions {
     /// List the builds that would run, without running them
     #[arg(long)]
     pub plan: bool,
+    /// Tune every member of the workspace in turn (nine clean builds each) instead of one package
+    #[arg(long, conflicts_with_all = ["package", "bin"])]
+    pub workspace: bool,
 }
 
 /// The profile name goes into a `--config` key unquoted, so keep it to what a bare TOML key
@@ -341,6 +348,65 @@ pub fn run(options: &TuneOptions, progress: &mut dyn FnMut(&str)) -> Result<Tuni
     assemble(&options.profile, baseline, variants)
 }
 
+/// Why a workspace member is left out, given the binaries it builds; `None` when it can be
+/// tuned. Settings are judged by the executable's size, so a member needs exactly one binary
+/// (`--bin` cannot be given per member).
+#[must_use]
+pub fn skip_reason(bins: &[String]) -> Option<String> {
+    match bins {
+        [_] => None,
+        [] => Some("builds no binary, whose size `tune` compares".to_owned()),
+        several => Some(format!(
+            "builds several binaries ({}); tune it alone with `-p` and `--bin`",
+            several.join(", ")
+        )),
+    }
+}
+
+/// Runs `f` for each workspace member as if `-p <member>` had been given; members that
+/// [`skip_reason`] rules out are left out.
+fn per_member<T>(
+    options: &TuneOptions,
+    mut f: impl FnMut(&TuneOptions) -> Result<T, Error>,
+) -> Result<Workspace<T>, Error> {
+    // Up front, so a bad profile fails even when every member is left out.
+    check_profile(&options.profile)?;
+    let mut members = Vec::new();
+    for (package, bins) in cargo_metadata::member_bins(&options.build)? {
+        let status = if let Some(reason) = skip_reason(&bins) {
+            Status::Skipped(reason)
+        } else {
+            let mut one = options.clone();
+            one.build.package = vec![package.clone()];
+            Status::Done(f(&one)?)
+        };
+        members.push(Member { package, status });
+    }
+    Ok(Workspace { members })
+}
+
+/// [`run`] for every member of the workspace. `progress` is told which member each step is for.
+///
+/// # Errors
+/// Fails when any member's `run` does, a failing baseline included.
+pub fn run_workspace(
+    options: &TuneOptions,
+    progress: &mut dyn FnMut(&str),
+) -> Result<Workspace<Tuning>, Error> {
+    per_member(options, |one| {
+        let member = one.build.package.join(",");
+        run(one, &mut |step| progress(&format!("{member}: {step}")))
+    })
+}
+
+/// [`plan`] for every member of the workspace.
+///
+/// # Errors
+/// Fails when the profile name cannot be used in a `--config` key.
+pub fn plan_workspace(options: &TuneOptions) -> Result<Workspace<Plan>, Error> {
+    per_member(options, plan)
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test code")]
 mod tests {
@@ -364,7 +430,32 @@ mod tests {
             bin: None,
             jobs: None,
             plan: false,
+            workspace: false,
         }
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_member_with_exactly_one_binary_is_tuned() {
+        assert_eq!(skip_reason(&names(&["app"])), None);
+    }
+
+    #[test]
+    fn a_member_without_a_binary_is_left_out_with_the_reason() {
+        assert!(skip_reason(&[]).is_some_and(|r| r.contains("builds no binary")));
+    }
+
+    #[test]
+    fn a_member_with_several_binaries_is_left_out_and_they_are_named() {
+        let reason = skip_reason(&names(&["a", "b"])).unwrap();
+
+        assert!(
+            reason.contains("(a, b)") && reason.contains("--bin"),
+            "{reason}"
+        );
     }
 
     fn measured(bytes: Option<u64>, seconds: f64) -> Measurement {
