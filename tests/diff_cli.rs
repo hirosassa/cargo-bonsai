@@ -136,3 +136,36 @@ fn a_file_that_is_not_a_report_is_an_error_naming_it() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("base.json"), "{stderr}");
 }
+
+#[test]
+fn markdown_prints_a_comment_that_still_carries_the_gate_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let out = diff(
+        dir.path(),
+        &["--markdown", "--fail-on-increase"],
+        &report(1.0, 1000),
+        &report(2.0, 5000),
+    );
+
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("### cargo-bonsai diff"), "{text}");
+    assert!(text.contains("| changed | dep v0.1.0 |"), "{text}");
+    assert!(text.contains(":x: **gate failed**"), "{text}");
+}
+
+#[test]
+fn markdown_and_json_cannot_be_combined() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("a.json"), &report(1.0, 1000));
+
+    let out = bonsai()
+        .args(["--json", "diff", "--markdown"])
+        .arg(dir.path().join("a.json"))
+        .arg(dir.path().join("a.json"))
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+}

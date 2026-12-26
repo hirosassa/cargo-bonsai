@@ -25,6 +25,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   change in binary size and build time against the baseline. The settings are passed with
   `--config`, so nothing is edited. `--profile` picks the profile (default `release`);
   `--plan` lists the builds without running them.
+- `diff --markdown`: the comparison as Markdown tables with the `--fail-on-increase`
+  verdict, for a pull request comment; the README has a GitHub Actions example. Opt-in; not
+  with `--json`, and the default text and JSON are unchanged.
 
 ## [0.2.0] - 2026-12-24
 
