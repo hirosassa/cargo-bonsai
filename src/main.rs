@@ -792,9 +792,10 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
     }
 }
 
-/// `--fail-on-increase` found the build grew. Errors use 2 (as clap's usage errors already do),
-/// so CI can tell "the build grew" from "the tool broke".
+/// `--fail-on-increase` found the build grew.
 const EXIT_GATE_FAILED: u8 = 1;
+/// Any error; 2 is also what clap uses for usage errors, so CI can tell "the build grew" from
+/// "the tool broke".
 const EXIT_ERROR: u8 = 2;
 
 fn main() -> ExitCode {

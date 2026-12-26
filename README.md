@@ -638,9 +638,6 @@ Every command uses the same statuses:
 | 1 | `diff --fail-on-increase` only: the total grew by more than the allowance; the verdict is in the output |
 | 2 | Error: invalid arguments, unreadable or malformed input, a failed build or cargo command, or a write failure. The message is on stderr and stdout is empty |
 
-Before this was split, errors also exited with 1. A script that treats any non-zero status
-as failure is unaffected; one that checked `== 1` to detect an error must check for 2.
-
 ## `versions`: which crates are built in several versions?
 
 `cargo tree -d` shows the duplicates; `versions` also says how far each could be unified.
