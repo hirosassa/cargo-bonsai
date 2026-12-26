@@ -7,37 +7,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Added
-
-- `report --by section`: size the binary file by section (`.text`, `.eh_frame`, ...), with
-  debug info and everything no section covers as their own rows so the table adds up to
-  the file size, and hints about `panic`, `strip` and `debug` when unwind tables or debug
-  info are large. Opt-in; the default text and JSON are unchanged.
-- `time --what-if <crate>`: how much shorter the longest dependency chain gets if the
-  crate took no time. `time --parallelism`: concurrency over the build, thread
-  utilization, the longest idle stretches and whether the build is CPU-bound or limited by
-  the dependency chain. Both are opt-in; the default `time` output and JSON are unchanged.
-- `time --incremental`: build, touch one source file (`--file`, by default the root of the
-  binary or library) and build again, and show which units the rebuild recompiled, how
-  many were up to date, and the time the longest chain does not explain as `link and other
-  (estimated)`. Both builds use a throw-away target directory and the touched file's
-  modification time is restored afterwards. Opt-in and exclusive with `--sections`, `--by`,
-  `--what-if`, `--parallelism` and `--cmd`; the default `time` output and JSON are unchanged.
-- `time --cmd check|test`: take the timings from `cargo check` (metadata-only units) or
-  `cargo test --no-run` (test targets get their own units) instead of `cargo build`.
-  Opt-in; the default is `build` and the output is unchanged.
-- `tune --workspace`: tune every workspace member in turn, grouped under `== <member> ==`
-  headings; `--plan` lists the builds per member. Members with no binary or several are
-  skipped with the reason, and a failing baseline stops the run. `--json` wraps each
-  member's unchanged result in `members[]`.
-- `tune`: rebuild with each profile setting (`opt-level`, `lto`, `codegen-units`,
-  `panic = "abort"`, `strip`, `debug`) switched on top of your `Cargo.toml` and report the
-  change in binary size and build time against the baseline. The settings are passed with
-  `--config`, so nothing is edited. `--profile` picks the profile (default `release`);
-  `--plan` lists the builds without running them.
-- `diff --markdown`: the comparison as Markdown tables with the `--fail-on-increase`
-  verdict, for a pull request comment; the README has a GitHub Actions example. Opt-in; not
-  with `--json`, and the default text and JSON are unchanged.
+## [0.3.0] - 2026-12-26
 
 ### Changed
 
@@ -46,7 +16,39 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   exits with 1, and success with 0, so CI can tell "the build grew" from "the tool broke".
   Scripts that treat any non-zero status as failure, or check `== 1` for the gate, are
   unaffected; scripts that checked `== 1` to catch errors must now check for 2. Usage
-  errors from the argument parser already exited with 2.
+  errors from the argument parser already exited with 2. (#40)
+
+### Added
+
+- `report --by section`: size the binary file by section (`.text`, `.eh_frame`, ...), with
+  debug info and everything no section covers as their own rows so the table adds up to
+  the file size, and hints about `panic`, `strip` and `debug` when unwind tables or debug
+  info are large. Opt-in; the default text and JSON are unchanged. (#30)
+- `time --what-if <crate>`: how much shorter the longest dependency chain gets if the
+  crate took no time. `time --parallelism`: concurrency over the build, thread
+  utilization, the longest idle stretches and whether the build is CPU-bound or limited by
+  the dependency chain. Both are opt-in; the default `time` output and JSON are unchanged. (#31)
+- `time --incremental`: build, touch one source file (`--file`, by default the root of the
+  binary or library) and build again, and show which units the rebuild recompiled, how
+  many were up to date, and the time the longest chain does not explain as `link and other
+  (estimated)`. Both builds use a throw-away target directory and the touched file's
+  modification time is restored afterwards. Opt-in and exclusive with `--sections`, `--by`,
+  `--what-if`, `--parallelism` and `--cmd`; the default `time` output and JSON are unchanged. (#37)
+- `time --cmd check|test`: take the timings from `cargo check` (metadata-only units) or
+  `cargo test --no-run` (test targets get their own units) instead of `cargo build`.
+  Opt-in; the default is `build` and the output is unchanged. (#32)
+- `tune --workspace`: tune every workspace member in turn, grouped under `== <member> ==`
+  headings; `--plan` lists the builds per member. Members with no binary or several are
+  skipped with the reason, and a failing baseline stops the run. `--json` wraps each
+  member's unchanged result in `members[]`. (#39)
+- `tune`: rebuild with each profile setting (`opt-level`, `lto`, `codegen-units`,
+  `panic = "abort"`, `strip`, `debug`) switched on top of your `Cargo.toml` and report the
+  change in binary size and build time against the baseline. The settings are passed with
+  `--config`, so nothing is edited. `--profile` picks the profile (default `release`);
+  `--plan` lists the builds without running them. (#34)
+- `diff --markdown`: the comparison as Markdown tables with the `--fail-on-increase`
+  verdict, for a pull request comment; the README has a GitHub Actions example. Opt-in; not
+  with `--json`, and the default text and JSON are unchanged. (#33)
 
 ## [0.2.0] - 2026-12-24
 
@@ -116,6 +118,7 @@ First release.
   with `tokio = ["dep:tokio", "tokio/rt"]`.
 - Cargo colour output is disabled so escape codes never reach the parsed output.
 
-[Unreleased]: https://github.com/hirosassa/cargo-bonsai/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/hirosassa/cargo-bonsai/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/hirosassa/cargo-bonsai/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/hirosassa/cargo-bonsai/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/hirosassa/cargo-bonsai/releases/tag/v0.1.0
