@@ -13,6 +13,7 @@ cargo bonsai features <crate> <feature>   why is this feature enabled?
 cargo bonsai time                         which crates take the longest to compile?
 cargo bonsai time --what-if <crate>       how much shorter would the build get without it?
 cargo bonsai time --parallelism           were the threads busy, or waiting on dependencies?
+cargo bonsai time --cmd check|test        the same for `cargo check` / `cargo test --no-run`
 cargo bonsai report                       what does each direct dependency cost?
 cargo bonsai why <symbol>                 what keeps this symbol in the binary?
 cargo bonsai ablate -p <crate>            what does each feature of a crate cost?
@@ -126,6 +127,21 @@ their own schema (`what_if` and `parallelism`, each present only when asked for)
 default `time` schema is not touched. The chain is computed from the dependency edges
 alone, as if there were threads to spare, so its "before" is not the observed
 critical path (shown by plain `time`) and the saving is a rough guide, not a promise.
+
+### `time --cmd`: check and test builds
+
+`--cmd check` takes the timings from `cargo check` and `--cmd test` from
+`cargo test --no-run` instead of `cargo build` (the default, `--cmd build`), to see where the
+time of an edit-check loop or of compiling the tests goes. The report format is the same as
+for a build, so every other `time` option works with it. Two things differ, as seen on real
+cargo output:
+
+- With `check`, units only produce metadata (no code generation), so they are much faster
+  than in a build and the ranking can differ; their targets are labelled `(check)`.
+- With `test`, the test targets get units of their own (`app "lib" (test)`,
+  `it "test" (test)`), next to the normal ones for the dependencies and the binary.
+
+Opt-in: without `--cmd` the output, JSON included, is unchanged.
 
 ### `time --by kind`: build scripts and proc-macros
 

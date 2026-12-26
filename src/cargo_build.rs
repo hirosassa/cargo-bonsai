@@ -19,6 +19,38 @@ pub struct TimeOptions {
     pub jobs: Option<u32>,
 }
 
+/// Which cargo command `time` takes its `--timings` from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum BuildCmd {
+    /// `cargo build` (the default)
+    #[default]
+    Build,
+    /// `cargo check`: units only produce metadata, so they are much faster than a build
+    Check,
+    /// `cargo test --no-run`: also compiles the test targets, without running them
+    Test,
+}
+
+impl BuildCmd {
+    /// The cargo arguments that run this command with a timing report.
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Build => &["build", "--timings"],
+            Self::Check => &["check", "--timings"],
+            Self::Test => &["test", "--no-run", "--timings"],
+        }
+    }
+
+    /// How cargo errors name the command.
+    fn what(self) -> &'static str {
+        match self {
+            Self::Build => "cargo build",
+            Self::Check => "cargo check",
+            Self::Test => "cargo test --no-run",
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
     #[error("failed to prepare or read the build output: {0}")]
@@ -49,8 +81,31 @@ pub struct ReportBuild {
 /// # Errors
 /// Fails when cargo cannot be run, the build fails, or the report is missing.
 pub fn run(options: &TimeOptions) -> Result<String, BuildError> {
+    run_cmd(options, BuildCmd::Build)
+}
+
+/// [`run`] with `cmd` in place of `cargo build`.
+///
+/// # Errors
+/// Fails like [`run`].
+pub fn run_cmd(options: &TimeOptions, cmd: BuildCmd) -> Result<String, BuildError> {
     let target_dir = tempfile::tempdir()?;
-    Ok(build(target_dir.path(), options, false, None, false)?.timings_html)
+    let mut args = cmd.args().to_vec();
+    args.extend(["--color", "never"]);
+    if options.release {
+        args.push("--release");
+    }
+    let jobs = options.jobs.map(|jobs| jobs.to_string());
+    if let Some(jobs) = &jobs {
+        args.extend(["--jobs", jobs]);
+    }
+    clean_build(target_dir.path(), &options.build, args, cmd.what())?;
+    Ok(fs::read_to_string(
+        target_dir
+            .path()
+            .join("cargo-timings")
+            .join("cargo-timing.html"),
+    )?)
 }
 
 /// [`run`] for every member of the workspace instead of the selected packages.
@@ -232,6 +287,14 @@ fn read_dsym(exe: &Path) -> Result<Option<Vec<u8>>, io::Error> {
 #[expect(clippy::unwrap_used, reason = "test code")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_command_asks_cargo_for_a_timing_report() {
+        assert_eq!(BuildCmd::default(), BuildCmd::Build);
+        assert_eq!(BuildCmd::Build.args(), ["build", "--timings"]);
+        assert_eq!(BuildCmd::Check.args(), ["check", "--timings"]);
+        assert_eq!(BuildCmd::Test.args(), ["test", "--no-run", "--timings"]);
+    }
 
     fn dwarf_dir(exe: &Path) -> PathBuf {
         let dir = PathBuf::from(format!("{}.dSYM", exe.display())).join("Contents/Resources/DWARF");
