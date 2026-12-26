@@ -539,7 +539,7 @@ fn sort_rows(rows: &mut [Row]) {
     });
 }
 
-fn first_line(error: &BuildError) -> String {
+pub(crate) fn first_line(error: &BuildError) -> String {
     let text = match error {
         BuildError::Cargo(CargoError::Failed { detail, .. }) => detail.clone(),
         other => other.to_string(),

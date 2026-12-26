@@ -24,6 +24,7 @@ pub mod text;
 pub mod timings;
 pub mod tree;
 mod tree_lines;
+pub mod tune;
 pub mod unification;
 pub mod unused;
 pub mod whatif;

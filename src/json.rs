@@ -1364,6 +1364,88 @@ pub fn diff(
     })
 }
 
+#[derive(Serialize)]
+struct TunePlanBuild {
+    /// `null` for the baseline build.
+    setting: Option<String>,
+    command: String,
+}
+
+#[derive(Serialize)]
+struct TunePlan {
+    profile: String,
+    builds: Vec<TunePlanBuild>,
+}
+
+/// The builds `tune --plan` would run.
+///
+/// # Errors
+/// Fails only if serialisation does.
+pub fn tune_plan(plan: &crate::tune::Plan) -> Result<String, serde_json::Error> {
+    to_string(&TunePlan {
+        profile: plan.profile.clone(),
+        builds: plan
+            .builds
+            .iter()
+            .map(|b| TunePlanBuild {
+                setting: b.setting.clone(),
+                command: b.command.clone(),
+            })
+            .collect(),
+    })
+}
+
+/// What one setting changed; the changes are `null` when the build failed.
+#[derive(Serialize)]
+struct TuneRow {
+    setting: String,
+    /// The compiler's first error line when the build with the setting failed.
+    build_failed: Option<String>,
+    /// Binary size change against the baseline (negative: smaller); `null` without a binary.
+    size_change_bytes: Option<i64>,
+    /// Wall-clock change in seconds, to the millisecond: one measurement, not a benchmark.
+    time_change_seconds: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct Tune {
+    profile: String,
+    baseline_bytes: Option<u64>,
+    baseline_seconds: f64,
+    rows: Vec<TuneRow>,
+}
+
+/// # Errors
+/// Fails only if serialisation does.
+pub fn tune(result: &crate::tune::Tuning) -> Result<String, serde_json::Error> {
+    to_string(&Tune {
+        profile: result.profile.clone(),
+        baseline_bytes: result.baseline.bytes,
+        baseline_seconds: rounded(result.baseline.seconds),
+        rows: result
+            .rows
+            .iter()
+            .map(|row| {
+                let setting = row.setting.clone();
+                match &row.outcome {
+                    crate::tune::Outcome::Built(delta) => TuneRow {
+                        setting,
+                        build_failed: None,
+                        size_change_bytes: delta.bytes,
+                        time_change_seconds: Some(rounded(delta.seconds)),
+                    },
+                    crate::tune::Outcome::Failed(error) => TuneRow {
+                        setting,
+                        build_failed: Some(error.clone()),
+                        size_change_bytes: None,
+                        time_change_seconds: None,
+                    },
+                }
+            })
+            .collect(),
+    })
+}
+
 #[cfg(test)]
 #[expect(
     clippy::unwrap_used,
