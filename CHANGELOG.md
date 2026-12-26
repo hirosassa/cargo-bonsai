@@ -20,6 +20,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `time --cmd check|test`: take the timings from `cargo check` (metadata-only units) or
   `cargo test --no-run` (test targets get their own units) instead of `cargo build`.
   Opt-in; the default is `build` and the output is unchanged.
+- `tune`: rebuild with each profile setting (`opt-level`, `lto`, `codegen-units`,
+  `panic = "abort"`, `strip`, `debug`) switched on top of your `Cargo.toml` and report the
+  change in binary size and build time against the baseline. The settings are passed with
+  `--config`, so nothing is edited. `--profile` picks the profile (default `release`);
+  `--plan` lists the builds without running them.
 
 ## [0.2.0] - 2026-12-24
 

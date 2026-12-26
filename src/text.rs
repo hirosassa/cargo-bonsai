@@ -1234,6 +1234,111 @@ pub fn diff(diff: &Diff, verdict: Option<&Verdict>, top: usize) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
+/// Renders the builds `tune --plan` would run.
+#[must_use]
+pub fn tune_plan(plan: &crate::tune::Plan) -> String {
+    let lines: Vec<String> = plan
+        .builds
+        .iter()
+        .enumerate()
+        .map(|(i, build)| {
+            let what = build
+                .setting
+                .as_ref()
+                .map_or_else(|| "baseline".to_owned(), |s| format!("with `{s}`"));
+            format!(
+                "{:>3}. {what}\n       {}\n",
+                i.saturating_add(1),
+                build.command
+            )
+        })
+        .collect();
+    format!(
+        "{} builds of the `{}` profile, one after the other (nothing was built):\n{}",
+        plan.builds.len(),
+        plan.profile,
+        lines.concat()
+    )
+}
+
+/// A table whose first `left_columns` columns are left-aligned and the rest right-aligned.
+/// A `build failed (...)` cell runs on past its column instead of widening it.
+fn build_table<const N: usize>(
+    header: [&str; N],
+    cells: &[[String; N]],
+    left_columns: usize,
+) -> String {
+    let widths: Vec<usize> = (0..N)
+        .map(|column| {
+            cells
+                .iter()
+                .filter_map(|row| row.get(column))
+                .filter(|cell| !cell.starts_with("build failed"))
+                .map(|cell| cell.chars().count())
+                .chain(header.get(column).map(|h| h.chars().count()))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let line = |columns: &[&str]| {
+        let padded: Vec<String> = columns
+            .iter()
+            .zip(&widths)
+            .enumerate()
+            .map(|(i, (cell, w))| {
+                if i < left_columns {
+                    format!("{cell:<w$}")
+                } else {
+                    format!("{cell:>w$}")
+                }
+            })
+            .collect();
+        format!("{}\n", padded.join("  ").trim_end())
+    };
+    let mut out = line(&header);
+    for row in cells {
+        let columns: Vec<&str> = row.iter().map(String::as_str).collect();
+        out.push_str(&line(&columns));
+    }
+    out
+}
+
+/// Renders what each profile setting changed against the baseline build.
+#[must_use]
+pub fn tune(result: &crate::tune::Tuning) -> String {
+    let header = ["setting", "size change", "time change"];
+    let cells: Vec<[String; 3]> = result
+        .rows
+        .iter()
+        .map(|row| match &row.outcome {
+            crate::tune::Outcome::Built(delta) => [
+                row.setting.clone(),
+                delta.bytes.map_or_else(|| "-".to_owned(), signed_bytes),
+                format!("{}s", signed_seconds(delta.seconds)),
+            ],
+            crate::tune::Outcome::Failed(error) => [
+                row.setting.clone(),
+                format!("build failed ({error})"),
+                String::new(),
+            ],
+        })
+        .collect();
+    let mut out = build_table(header, &cells, 1);
+    let baseline_size = result
+        .baseline
+        .bytes
+        .map_or_else(String::new, |b| format!(", binary {}", format_bytes(b)));
+    let summary = format!(
+        "Each row sets one key of the `{}` profile on top of your Cargo.toml and rebuilds from scratch; changes are against the baseline build ({}s{baseline_size}).\n",
+        result.profile,
+        signed_seconds(result.baseline.seconds),
+    );
+    out.push_str(&summary);
+    out.push_str("A row that sets what your profile already has changes nothing: the effective value is not known, so such rows read as noise.\n");
+    out.push_str("Sizes are the executable's bytes; times are wall-clock from a single measurement: treat them as a rough guide.\n");
+    out
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test code")]
 mod tests {

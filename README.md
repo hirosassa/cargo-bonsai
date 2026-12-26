@@ -18,6 +18,7 @@ cargo bonsai report                       what does each direct dependency cost?
 cargo bonsai why <symbol>                 what keeps this symbol in the binary?
 cargo bonsai ablate -p <crate>            what does each feature of a crate cost?
 cargo bonsai unused -p <crate>            which features can probably go?
+cargo bonsai tune                         what does each profile setting (opt-level, lto, ...) change?
 cargo bonsai suggest -p <crate>           which edits would switch them off?
 cargo bonsai unused --workspace           the same, for every workspace member
 cargo bonsai unused --dep-features        ... and the features written on dependencies
@@ -348,6 +349,42 @@ this manifest, so it only appears as a count, as do features whose enabler was n
 Same options as `unused`. Each saving was measured on its own; the savings of several edits
 overlap and do not add up. As with `unused`, run your tests after an edit. `--json` adds the
 edits as `proposals[].changes` with a `kind` field.
+
+## `tune`: what does each profile setting change?
+
+```
+$ cargo bonsai tune --plan        # list the builds, run nothing
+$ cargo bonsai tune               # the `release` profile
+$ cargo bonsai tune --profile dev
+setting                size change  time change
+strip = "symbols"          -1.1 MiB       0.12s
+opt-level = "z"          -812.0 KiB      -1.30s
+lto = "fat"              -540.2 KiB       9.84s
+panic = "abort"          -210.7 KiB      -0.40s
+debug = false                    0B       0.02s
+```
+
+`tune` builds once as your `Cargo.toml` says (the baseline), then once per candidate with
+one key of the profile overridden: `opt-level` (`"s"`, `"z"`, `3`), `lto = "fat"`,
+`codegen-units = 1`, `panic = "abort"`, `strip = "symbols"` and `debug = false`. Every row is
+"what if I changed this setting to X", against the baseline. Settings go in with
+`cargo build --config profile.<name>.<key>=<value>`, so your `Cargo.toml` is never touched.
+Takes the usual `-p`, `--features`, `--target`, `--bin`, `-j`, `--manifest-path`, `--locked`
+and `--offline`; `--profile` names the profile (default `release`).
+
+- The effective value of a profile key cannot be read from cargo, so only the overriding
+  side is measured. A row that sets what your profile already has changes nothing (any
+  difference is noise).
+- Each build starts from an empty throw-away target directory, since changing the profile
+  recompiles everything anyway. A run is therefore 9 full builds: use `--plan` first.
+- Size is the executable's bytes, which is deterministic. Time is the wall-clock of one
+  `cargo build`: a rough guide, not a benchmark.
+- Settings are tried one at a time; their effects do not simply add up.
+- A setting that does not build (e.g. `panic = "abort"` with a crate that needs unwinding)
+  becomes a `build failed` row and the run goes on. A failing baseline stops it.
+- Not covered: per-package `[profile.*.package]` overrides, custom values for the keys, and
+  `--workspace`. `--json` has `profile`, `baseline_bytes`, `baseline_seconds` and `rows[]`
+  (`setting`, `size_change_bytes`, `time_change_seconds`, `build_failed`).
 
 ## `--dep-features`: features written on a dependency
 

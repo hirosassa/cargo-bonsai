@@ -23,6 +23,7 @@ use cargo_bonsai::symbols;
 use cargo_bonsai::text;
 use cargo_bonsai::timings;
 use cargo_bonsai::tree;
+use cargo_bonsai::tune::{self, TuneOptions};
 use cargo_bonsai::unused;
 use cargo_bonsai::whatif;
 use cargo_bonsai::why_live;
@@ -108,6 +109,11 @@ enum Command {
     Suggest {
         #[command(flatten)]
         options: AblateOptions,
+    },
+    /// Measure what each profile setting (opt-level, lto, ...) changes by rebuilding with it
+    Tune {
+        #[command(flatten)]
+        options: TuneOptions,
     },
     /// Compare two `report --json` outputs and show what grew or shrank
     Diff {
@@ -244,6 +250,8 @@ enum Outcome {
     AblatePlanWorkspace(Workspace<ablate::Plan>),
     UnusedWorkspace(Workspace<unused::Unused>),
     SuggestWorkspace(Workspace<suggest::Suggestions>),
+    Tune(tune::Tuning),
+    TunePlan(tune::Plan),
     Diff(diff::Diff, Option<diff::Verdict>, usize),
     Versions(duplicates::Duplicates, usize),
 }
@@ -385,6 +393,8 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             let ablation = ablate::run(&options, &mut report_progress)?;
             Ok(Outcome::Suggest(suggest_for(&options, None, ablation)?))
         }
+        Command::Tune { options } if options.plan => Ok(Outcome::TunePlan(tune::plan(&options)?)),
+        Command::Tune { options } => Ok(Outcome::Tune(tune::run(&options, &mut report_progress)?)),
         Command::Diff {
             base,
             head,
@@ -715,6 +725,10 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
         (Outcome::UnusedWorkspace(result), true) => json::unused_workspace(result),
         (Outcome::SuggestWorkspace(result), false) => Ok(text::suggest_workspace(result)),
         (Outcome::SuggestWorkspace(result), true) => json::suggest_workspace(result),
+        (Outcome::Tune(result), false) => Ok(text::tune(result)),
+        (Outcome::Tune(result), true) => json::tune(result),
+        (Outcome::TunePlan(plan), false) => Ok(text::tune_plan(plan)),
+        (Outcome::TunePlan(plan), true) => json::tune_plan(plan),
         (Outcome::Diff(result, verdict, top), false) => {
             Ok(text::diff(result, verdict.as_ref(), *top))
         }
