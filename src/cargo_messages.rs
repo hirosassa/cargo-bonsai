@@ -149,6 +149,11 @@ pub fn fresh_units(output: &str) -> usize {
         .count()
 }
 
+/// The package name of a `-p` spec such as `name`, `name@1.2` or `name:1.2`.
+fn spec_name(spec: &str) -> &str {
+    spec.split(['@', ':']).next().unwrap_or(spec)
+}
+
 /// The root source file of what the build was asked for: the last binary or library it
 /// produced (the root finishes after everything it depends on), narrowed to the packages in
 /// `packages` and to the binary `bin` when those are given.
@@ -163,7 +168,7 @@ pub fn root_source(output: &str, packages: &[String], bin: Option<&str>) -> Resu
                 || l.package_id
                     .as_deref()
                     .and_then(name_and_version)
-                    .is_some_and(|(name, _)| packages.contains(&name))
+                    .is_some_and(|(name, _)| packages.iter().any(|spec| spec_name(spec) == name))
         })
         .filter_map(|l| l.target)
         .filter(|t| !t.kind.iter().any(|k| k == "custom-build"))
@@ -306,6 +311,19 @@ mod tests {
 
         assert_eq!(by_package, PathBuf::from("/t/a/src/lib.rs"));
         assert_eq!(by_bin, PathBuf::from("/t/b/src/main.rs"));
+    }
+
+    #[test]
+    fn a_package_spec_with_a_version_selects_by_its_name() {
+        let output = format!(
+            "{}\n{}\n",
+            artifact("a", "a", "lib", "/t/a/src/lib.rs", false),
+            artifact("b", "b", "lib", "/t/b/src/lib.rs", false),
+        );
+
+        let found = root_source(&output, &["a@0.1.0".to_owned()], None).unwrap();
+
+        assert_eq!(found, PathBuf::from("/t/a/src/lib.rs"));
     }
 
     #[test]

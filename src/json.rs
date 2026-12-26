@@ -2418,6 +2418,7 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(keys, ["build_seconds", "critical_path", "units"]);
     }
+
     #[test]
     fn time_incremental_json_is_pinned() {
         let timings = test_support::analysis_sample();

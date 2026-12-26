@@ -2680,6 +2680,7 @@ Run your tests after an edit: a build that passes does not prove the feature is 
 
         assert!(out.contains("not a promise"), "{out}");
     }
+
     #[test]
     fn time_incremental_lists_units_and_the_remainder() {
         let result = crate::incremental::analyze(&test_support::analysis_sample(), 7.0, 4).unwrap();

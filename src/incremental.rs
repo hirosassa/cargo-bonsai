@@ -2,7 +2,7 @@
 //!
 //! The timing report of the second build lists only the units cargo recompiled, so it already
 //! is the answer to "what did this change cost". The linker runs inside the last unit of a
-//! binary or dynamic library, so cargo's report has no separate entry for linking; what is
+//! binary, so cargo's report has no separate entry for linking; what is
 //! left of the wall-clock time once the longest chain of units is subtracted is shown as
 //! "link and other", an estimate.
 
@@ -31,12 +31,14 @@ impl Recompiled {
         }
     }
 
-    /// Whether the unit ends in a link step (a binary or a dynamic library).
     fn links(&self) -> bool {
-        ["\"bin\"", "\"cdylib\"", "\"dylib\""]
-            .iter()
-            .any(|kind| self.target.ends_with(kind))
+        ends_in_link(&self.target)
     }
+}
+
+/// Whether a unit building `target` ends in a link step (a binary; cargo's report does not name the crate type of library units, so a dynamic library is not recognised).
+fn ends_in_link(target: &str) -> bool {
+    target.ends_with("\"bin\"")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,9 +81,7 @@ pub fn analyze(timings: &Timings, total_seconds: f64, fresh: usize) -> Result<In
     let chain = timings.critical_units();
     Ok(Incremental {
         chain_seconds: chain.iter().map(|u| u.duration).sum(),
-        chain_ends_in_link: chain
-            .last()
-            .is_some_and(|u| Recompiled::from_unit(u).links()),
+        chain_ends_in_link: chain.last().is_some_and(|u| ends_in_link(&u.target)),
         recompiled,
         fresh,
         total_seconds,

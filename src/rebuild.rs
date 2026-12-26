@@ -32,10 +32,13 @@ pub struct Touched {
 pub fn touch(path: &Path) -> io::Result<Touched> {
     let original = fs::metadata(path)?.modified()?;
     let file = File::options().write(true).open(path)?;
-    let bumped = original
+    // One second past both, so that a filesystem with whole-second timestamps still sees
+    // the file as newer than what the first build recorded.
+    let bumped = SystemTime::now()
+        .max(original)
         .checked_add(Duration::from_secs(1))
         .unwrap_or(original);
-    file.set_modified(SystemTime::now().max(bumped))?;
+    file.set_modified(bumped)?;
     Ok(Touched {
         path: path.to_owned(),
         original,
@@ -48,12 +51,12 @@ impl Touched {
         if self.restored {
             return Ok(());
         }
+        // Marked first: a failure is reported once, by the caller, and not retried by `Drop`.
+        self.restored = true;
         File::options()
             .write(true)
             .open(&self.path)?
-            .set_modified(self.original)?;
-        self.restored = true;
-        Ok(())
+            .set_modified(self.original)
     }
 
     /// Puts the modification time back.
@@ -111,9 +114,13 @@ pub fn run(
     file: Option<&Path>,
 ) -> Result<Rebuild, Error> {
     let target_dir = tempfile::tempdir().map_err(BuildError::from)?;
-    let args = build_args(options, bin, false);
-    let first = clean_build(target_dir.path(), &options.build, args, "cargo build")
-        .map_err(BuildError::from)?;
+    let first = clean_build(
+        target_dir.path(),
+        &options.build,
+        build_args(options, bin, false),
+        "cargo build",
+    )
+    .map_err(BuildError::from)?;
 
     let path = match file {
         Some(file) => file.to_owned(),

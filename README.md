@@ -147,7 +147,7 @@ link and other (estimated): 0.13s
 - Both builds go into a throw-away target directory, so your `target/` is left alone.
 - The touch changes the file's modification time only; its contents are not read or written,
   and the time is put back when the measurement ends, also when a build fails. A process
-  that is killed outright (`kill -9`, power loss) cannot put it back; the file is
+  that is killed outright (Ctrl-C, `kill -9`, power loss) cannot put it back; the file is
   unchanged, and the only effect is that cargo rebuilds what depends on it next time.
 - The file is `--file <path>`, or by default the root source of what was built: the last
   binary or library target (narrowed by `-p` and `--bin`). A file that is not part of the
@@ -155,18 +155,18 @@ link and other (estimated): 0.13s
 - `--release`, `-p`, `--bin`, `--features` and the other build flags work as in `time`.
   `--top` limits the units listed.
 - Opt-in and exclusive with `--sections`, `--by`, `--what-if`, `--parallelism` and `--cmd`.
-  `--json` has its own schema (`touched`, `total_seconds`, `recompiled`, `fresh_units`,
+  `--json` has its own schema (`touched`, `total_seconds`, `recompiled_units`, `recompiled`, `fresh_units`,
   `chain_seconds`, `link_and_other_seconds`, `link_may_dominate`); the default `time`
   output is unchanged.
 
 **How the numbers are found** (checked against real cargo): the timing report of the second
 build lists only the units cargo recompiled, so it is the answer by itself; units that were
 up to date are counted from cargo's JSON messages (`fresh`). **The link is not a separate
-item.** The linker runs inside the last unit of a binary or dynamic library, and that unit's
+item.** The linker runs inside the last unit of a binary (or dynamic library), and that unit's
 seconds include it (a linker slowed by two seconds showed up as a unit of 2.3s). So `link
 and other (estimated)` is the whole rebuild's wall-clock time minus the longest chain of
 recompiled units: mostly cargo's own work (fingerprinting, starting rustc), and zero when
-the units overlap more than that. When the slowest unit is a binary taking at least half of
+the units overlap more than that. When the slowest unit is a binary (dynamic libraries are not recognised: cargo does not name their crate type) taking at least half of
 the rebuild, the output suggests looking at the linker (`lld`, `mold`) and at `debug` /
 `split-debuginfo`; it does not read your current settings, so it is a pointer, not a
 diagnosis. One build per side makes the numbers a rough guide: a rebuild of a few hundred
