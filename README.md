@@ -568,9 +568,9 @@ cargo bonsai diff base.json head.json --fail-on-increase \
 ```
 
 The exit status is 1 when the total grew by more than the allowed increase (the verdict is
-printed first); see [Exit status](#exit-status). The default allowance is 0, which also fails on jitter: build times are
-wall-clock sums that overlap in parallel builds, so they are a rough guide rather than a
-benchmark. Give `--max-increase-seconds` some headroom, or gate on size only with a large
+printed first); see [Exit status](#exit-status). The default allowance is 0, which also
+fails on jitter: build times are wall-clock sums that overlap in parallel builds, so they
+are a rough guide rather than a benchmark. Give `--max-increase-seconds` some headroom, or gate on size only with a large
 seconds value. Sizes are exact for the same toolchain and profile.
 
 ### A pull request comment
