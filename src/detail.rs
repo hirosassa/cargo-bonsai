@@ -2,7 +2,7 @@
 //! and generic functions instantiated several times.
 
 use crate::lines::FileSizes;
-use crate::symbols::{Duplicate, Error, duplicates, sizes_by_module};
+use crate::symbols::{Duplicate, Error, SectionSizes, duplicates, sizes_by_module};
 
 /// What the user asked `report` to show beyond the per-dependency table.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -10,6 +10,7 @@ pub struct Detail {
     pub modules: Option<ModuleSizes>,
     pub duplicates: Option<Vec<Duplicate>>,
     pub files: Option<FileSizes>,
+    pub sections: Option<SectionSizes>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +43,7 @@ impl Detail {
             modules,
             duplicates,
             files: None,
+            sections: None,
         })
     }
 }

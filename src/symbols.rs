@@ -19,6 +19,8 @@ pub enum Error {
     Overflow,
     #[error("a symbol lies outside its section (corrupt or unsupported binary)")]
     Layout,
+    #[error("the sections claim more bytes than the file holds (corrupt or unsupported binary)")]
+    SectionsExceedFile,
 }
 
 /// Bucket for symbols that belong to no Rust crate (C code, compiler-generated data).
@@ -95,6 +97,12 @@ pub fn find(binary: &[u8], query: &str) -> Result<Vec<Symbol>, Error> {
     Ok(found.into_iter().collect())
 }
 
+/// Whether `section` describes the program (DWARF, `.debug_gdb_scripts`) instead of being part of it.
+fn is_debug_section<'data>(section: &impl ObjectSection<'data>) -> Result<bool, Error> {
+    // rustc marks its gdb-script section as loadable, so the kind alone does not say.
+    Ok(section.kind() == object::SectionKind::Debug || section.name()?.contains("debug_"))
+}
+
 /// A defined symbol with the bytes it covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Extent {
@@ -142,10 +150,8 @@ pub(crate) fn symbol_extents(binary: &[u8]) -> Result<Vec<Extent>, Error> {
                 .and_then(|end| end.checked_sub(address))
                 .ok_or(Error::Layout)?
         };
-        // rustc marks its gdb-script section as loadable, so the kind alone does not say.
-        let debug_section = file.section_by_index(object::SectionIndex(section))?;
-        let in_debug_section = debug_section.kind() == object::SectionKind::Debug
-            || debug_section.name()?.contains("debug_");
+        let in_debug_section =
+            is_debug_section(&file.section_by_index(object::SectionIndex(section))?)?;
         sized.push(Extent {
             name,
             address,
@@ -182,6 +188,108 @@ pub fn sizes_by_crate(binary: &[u8]) -> Result<BTreeMap<String, u64>, Error> {
         add(&mut sizes, owner, size)?;
     }
     Ok(sizes)
+}
+
+/// What the file is made of, by section, so that the rows add up to the file's size.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SectionSizes {
+    /// Sections with the same name (Mach-O `__const` in `__TEXT` and `__DATA_CONST`) summed,
+    /// largest first. Debug sections and sections without file contents (`.bss`) are not here.
+    pub rows: Vec<(String, u64)>,
+    /// All debug sections together.
+    pub debug: u64,
+    /// What no section covers: headers, padding and, on macOS, the symbol and string tables
+    /// (ELF lists `.symtab` and `.strtab` as sections of their own).
+    pub other: u64,
+    /// The size of the file.
+    pub total: u64,
+}
+
+/// A section that is large enough to be worth a second look at the build profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectionHint {
+    /// Unwind tables (`.eh_frame` / `__eh_frame`).
+    UnwindTables,
+    DebugInfo,
+}
+
+impl SectionHint {
+    /// A pointer, not a verdict: each setting changes behaviour, not only size.
+    #[must_use]
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::UnwindTables => {
+                "Unwind tables (.eh_frame) are a tenth or more of the file. `panic = \"abort\"` in the profile may shrink them, but it changes how panics behave, so check that first."
+            }
+            Self::DebugInfo => {
+                "Debug info is a tenth or more of the file. `strip` or a lower `debug` level in the profile may shrink it; a release binary you ship rarely needs it."
+            }
+        }
+    }
+}
+
+impl SectionSizes {
+    /// Whether `bytes` is at least a tenth of the file.
+    fn is_large(&self, bytes: u64) -> bool {
+        bytes.saturating_mul(10) >= self.total && bytes > 0
+    }
+
+    /// Profile settings worth reviewing, when the sections they affect are large.
+    #[must_use]
+    pub fn hints(&self) -> Vec<SectionHint> {
+        let unwind: u64 = self
+            .rows
+            .iter()
+            .filter(|(name, _)| name.trim_start_matches(['.', '_']).starts_with("eh_frame"))
+            .map(|(_, bytes)| *bytes)
+            .fold(0, u64::saturating_add);
+        let mut hints = Vec::new();
+        if self.is_large(unwind) {
+            hints.push(SectionHint::UnwindTables);
+        }
+        if self.is_large(self.debug) {
+            hints.push(SectionHint::DebugInfo);
+        }
+        hints
+    }
+}
+
+/// Bytes of `binary` per section; the rows, the debug sections and `other` sum to its size.
+///
+/// # Errors
+/// Fails when `binary` is not a recognised object file, the totals overflow, or its sections
+/// overlap so that they claim more than the file holds.
+pub fn sizes_by_section(binary: &[u8]) -> Result<SectionSizes, Error> {
+    let file = object::File::parse(binary)?;
+    let mut by_name = BTreeMap::new();
+    let mut debug = 0u64;
+    for section in file.sections() {
+        // Zero-fill sections (`.bss`) take no room in the file.
+        let Some((_, size)) = section.file_range() else {
+            continue;
+        };
+        if is_debug_section(&section)? {
+            debug = debug.checked_add(size).ok_or(Error::Overflow)?;
+        } else {
+            add(&mut by_name, section.name()?.to_owned(), size)?;
+        }
+    }
+    let total = u64::try_from(binary.len()).map_err(|_| Error::Overflow)?;
+    let covered = by_name
+        .values()
+        .try_fold(debug, |sum, bytes| sum.checked_add(*bytes))
+        .ok_or(Error::Overflow)?;
+    let other = total
+        .checked_sub(covered)
+        .ok_or(Error::SectionsExceedFile)?;
+    let mut rows: Vec<(String, u64)> = by_name.into_iter().collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(SectionSizes {
+        rows,
+        debug,
+        other,
+        total,
+    })
 }
 
 /// Removes generic arguments (`Vec<T>::push`, `drop_in_place::<T>`) but keeps the `<T as Trait>`
@@ -657,5 +765,76 @@ mod tests {
             "{:?}",
             found.iter().take(5).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn section_rows_debug_and_other_add_up_to_the_file_size() {
+        let binary = this_binary();
+
+        let sections = sizes_by_section(&binary).unwrap();
+
+        let sum: u64 =
+            sections.rows.iter().map(|(_, b)| b).sum::<u64>() + sections.debug + sections.other;
+        assert_eq!(sum, sections.total);
+        assert_eq!(sections.total, u64::try_from(binary.len()).unwrap());
+        assert!(sections.rows.is_sorted_by(|a, b| a.1 >= b.1));
+        assert!(
+            sections
+                .rows
+                .iter()
+                .any(|(n, _)| n == ".text" || n == "__text"),
+            "{:?}",
+            sections.rows
+        );
+        assert!(sections.rows.iter().all(|(n, _)| !n.contains("debug_")));
+        let mut names: Vec<_> = sections.rows.iter().map(|(n, _)| n).collect();
+        names.dedup();
+        assert_eq!(
+            names.len(),
+            sections.rows.len(),
+            "same-named sections are summed"
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_an_object_is_an_error() {
+        assert!(sizes_by_section(b"not an object file").is_err());
+    }
+
+    fn sections(rows: &[(&str, u64)], debug: u64, total: u64) -> SectionSizes {
+        SectionSizes {
+            rows: rows.iter().map(|(n, b)| ((*n).to_owned(), *b)).collect(),
+            debug,
+            other: 0,
+            total,
+        }
+    }
+
+    #[test]
+    fn large_unwind_tables_and_debug_info_each_give_a_hint_in_either_format() {
+        for eh in [".eh_frame", "__eh_frame"] {
+            let found = sections(&[(".text", 700), (eh, 100)], 100, 1000).hints();
+            assert_eq!(
+                found,
+                [SectionHint::UnwindTables, SectionHint::DebugInfo],
+                "{eh}"
+            );
+        }
+    }
+
+    #[test]
+    fn small_sections_give_no_hint() {
+        assert_eq!(
+            sections(&[(".text", 900), (".eh_frame", 99)], 99, 1000).hints(),
+            Vec::new()
+        );
+        assert_eq!(sections(&[], 0, 0).hints(), Vec::new());
+    }
+
+    #[test]
+    fn hint_texts_point_at_the_settings_without_promising_a_saving() {
+        assert!(SectionHint::UnwindTables.text().contains("panic"));
+        assert!(SectionHint::DebugInfo.text().contains("strip"));
+        assert!(SectionHint::DebugInfo.text().contains("may"));
     }
 }

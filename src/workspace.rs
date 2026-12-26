@@ -72,7 +72,7 @@ impl<T> Workspace<T> {
 pub fn report_skip(bins: &[String], needs_binary: bool) -> Option<String> {
     match bins {
         [] if needs_binary => Some(
-            "builds no binary, which `--by module`, `--by file` and `--duplicates` need".to_owned(),
+            "builds no binary, which `--by module`, `--by file`, `--by section` and `--duplicates` need".to_owned(),
         ),
         [] | [_] => None,
         several => Some(format!(

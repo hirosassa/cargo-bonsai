@@ -9,7 +9,7 @@ use crate::duplicates::{self, DuplicateCrate, Duplicates, Saving, Unify, Version
 use crate::kinds::{self, ByKind, KindTotal, Rebuilt, SharedWithHost, UnitKind};
 use crate::lines::FileSizes;
 use crate::suggest::{self, Change, Suggestions};
-use crate::symbols;
+use crate::symbols::{self, SectionSizes};
 use crate::timings::{Timings, Unit};
 use crate::tree::Chain;
 use crate::unification::KeptOn;
@@ -924,6 +924,35 @@ fn files_section(files: &FileSizes, top: usize) -> String {
     )
 }
 
+/// The per-section table. Every row is shown (a binary has a few dozen sections at most) so
+/// that the rows, the debug sections and `(other)` add up to the file size.
+fn sections_section(sections: &SectionSizes) -> String {
+    let mut rows: Vec<String> = sections
+        .rows
+        .iter()
+        .map(|(name, bytes)| format!("{:>10}  {name}\n", format_bytes(*bytes)))
+        .collect();
+    rows.push(format!(
+        "{:>10}  (debug info: every debug section together)\n",
+        format_bytes(sections.debug)
+    ));
+    rows.push(format!(
+        "{:>10}  (other: headers, padding, anything outside a section; on macOS the symbol tables)\n",
+        format_bytes(sections.other)
+    ));
+    let hints = sections
+        .hints()
+        .into_iter()
+        .map(|hint| format!("hint: {}\n", hint.text()))
+        .collect::<Vec<_>>()
+        .concat();
+    format!(
+        "size by section (largest first; same-named sections are summed and the rows add up to the file size, {})\n{}{hints}",
+        format_bytes(sections.total),
+        rows.concat()
+    )
+}
+
 /// [`report`] followed by the module and duplicate views that were asked for.
 #[must_use]
 pub fn report_with(breakdown: &Breakdown, top: usize, detail: &Detail) -> String {
@@ -943,6 +972,9 @@ pub fn report_with(breakdown: &Breakdown, top: usize, detail: &Detail) -> String
     }
     if let Some(files) = &detail.files {
         sections.push(files_section(files, top));
+    }
+    if let Some(by_section) = &detail.sections {
+        sections.push(sections_section(by_section));
     }
     if let Some(found) = &detail.duplicates {
         let rows = if found.is_empty() {
@@ -1686,6 +1718,66 @@ build took 4.00s; unit times are wall-clock sums and overlap, so they exceed it
         );
     }
 
+    fn section_detail(rows: &[(&str, u64)], debug: u64, other: u64) -> Detail {
+        use crate::symbols::SectionSizes;
+
+        let total = rows.iter().map(|(_, b)| *b).chain([debug, other]).sum();
+        Detail {
+            sections: Some(SectionSizes {
+                rows: rows.iter().map(|(n, b)| ((*n).to_owned(), *b)).collect(),
+                debug,
+                other,
+                total,
+            }),
+            ..Detail::default()
+        }
+    }
+
+    fn report_of_nothing() -> Breakdown {
+        use crate::breakdown::breakdown;
+        use crate::dep_graph::parse;
+        use std::collections::BTreeMap;
+
+        let graph = parse("0app v1.0.0\n").unwrap();
+        let timings = timings_of(
+            r#"{"i":0,"name":"app","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":1.0,"sections":null}"#,
+        );
+        breakdown(&graph, &timings, Some(&BTreeMap::new())).unwrap()
+    }
+
+    #[test]
+    fn sections_are_listed_with_debug_and_other_so_they_add_up_to_the_file() {
+        let detail = section_detail(&[(".text", 8192), (".rodata", 2048)], 1024, 512);
+
+        let text = report_with(&report_of_nothing(), 20, &detail);
+
+        assert!(text.contains(
+            "size by section (largest first; same-named sections are summed and the rows add up to the file size, 11.5 KiB)\n   8.0 KiB  .text\n   2.0 KiB  .rodata\n   1.0 KiB  (debug info: every debug section together)\n     512 B  (other: headers, padding, anything outside a section; on macOS the symbol tables)\n"
+        ), "{text}");
+        assert!(!text.contains("hint:"), "{text}");
+    }
+
+    #[test]
+    fn large_unwind_tables_and_debug_info_are_followed_by_hedged_hints() {
+        let detail = section_detail(&[(".text", 600), (".eh_frame", 200)], 200, 0);
+
+        let text = report_with(&report_of_nothing(), 20, &detail);
+
+        assert!(text.contains("hint: Unwind tables"), "{text}");
+        assert!(text.contains("hint: Debug info"), "{text}");
+        assert!(text.contains(" may "), "{text}");
+    }
+
+    #[test]
+    fn report_text_is_unchanged_without_sections() {
+        let result = report_of_nothing();
+
+        assert_eq!(
+            report_with(&result, 5, &Detail::default()),
+            report(&result, 5)
+        );
+    }
+
     #[test]
     fn small_sizes_are_in_bytes_and_large_ones_scale() {
         assert_eq!(format_bytes(512), "512 B");
@@ -1720,6 +1812,7 @@ build took 4.00s; unit times are wall-clock sums and overlap, so they exceed it
                 bytes: 4096,
             }]),
             files: None,
+            sections: None,
         };
 
         let plain = report(&result, 1);

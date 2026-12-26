@@ -7,6 +7,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `report --by section`: size the binary file by section (`.text`, `.eh_frame`, ...), with
+  debug info and everything no section covers as their own rows so the table adds up to
+  the file size, and hints about `panic`, `strip` and `debug` when unwind tables or debug
+  info are large. Opt-in; the default text and JSON are unchanged.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added
