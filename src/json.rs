@@ -357,6 +357,29 @@ struct Report {
     /// Only present with `--by file`.
     #[serde(skip_serializing_if = "Option::is_none")]
     files: Option<Files>,
+    /// Only present with `--by section`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sections: Option<Sections>,
+}
+
+#[derive(Serialize)]
+struct Sections {
+    /// The size of the file; `rows`, `debug_bytes` and `other_bytes` sum to it.
+    total_bytes: u64,
+    /// Largest first; sections with the same name are summed.
+    rows: Vec<SectionRow>,
+    /// All debug sections together.
+    debug_bytes: u64,
+    /// Headers, padding and, on macOS, the symbol and string tables (ELF lists them as sections).
+    other_bytes: u64,
+    /// Profile settings worth reviewing; a pointer, not a verdict.
+    hints: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+struct SectionRow {
+    name: String,
+    bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -485,6 +508,24 @@ fn report_of(breakdown: &Breakdown, top: usize, detail: &Detail) -> Report {
                 },
                 no_line_info_bytes: files.no_line_info,
             }
+        }),
+        sections: detail.sections.as_ref().map(|sections| Sections {
+            total_bytes: sections.total,
+            rows: sections
+                .rows
+                .iter()
+                .map(|(name, bytes)| SectionRow {
+                    name: name.clone(),
+                    bytes: *bytes,
+                })
+                .collect(),
+            debug_bytes: sections.debug,
+            other_bytes: sections.other,
+            hints: sections
+                .hints()
+                .into_iter()
+                .map(symbols::SectionHint::text)
+                .collect(),
         }),
         duplicates: detail.duplicates.as_ref().map(|found| {
             found
@@ -1756,6 +1797,7 @@ mod tests {
                 bytes: 300,
             }]),
             files: None,
+            sections: None,
         };
 
         let plain = parsed(&report(&result, 5).unwrap());
@@ -1770,6 +1812,38 @@ mod tests {
             detailed["duplicates"],
             json!([{"function": "core::ptr::drop_glue", "instances": 3, "bytes": 300}])
         );
+    }
+
+    #[test]
+    fn report_json_has_sections_only_when_asked_and_they_add_up_to_the_file() {
+        use crate::symbols::SectionSizes;
+
+        let graph = parse("0app v1.0.0\n1dep v2.0.0\n").unwrap();
+        let result = breakdown(&graph, &two_units(), Some(&BTreeMap::new())).unwrap();
+        let detail = Detail {
+            sections: Some(SectionSizes {
+                rows: vec![(".text".to_owned(), 600), (".eh_frame".to_owned(), 200)],
+                debug: 150,
+                other: 50,
+                total: 1000,
+            }),
+            ..Detail::default()
+        };
+
+        let plain = parsed(&report(&result, 5).unwrap());
+        let detailed = parsed(&report_with(&result, 1, &detail).unwrap());
+
+        assert!(plain.get("sections").is_none());
+        let sections = &detailed["sections"];
+        assert_eq!(sections["total_bytes"], 1000);
+        assert_eq!(
+            sections["rows"],
+            json!([{"name": ".text", "bytes": 600}, {"name": ".eh_frame", "bytes": 200}]),
+            "`--top` does not cut sections"
+        );
+        assert_eq!(sections["debug_bytes"], 150);
+        assert_eq!(sections["other_bytes"], 50);
+        assert_eq!(sections["hints"].as_array().unwrap().len(), 2);
     }
 
     #[test]

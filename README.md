@@ -383,8 +383,8 @@ answer "what does this member's dependency cost this member"), so the members' n
 add up to a whole-workspace build. A member that is a library gets the time columns only.
 
 Left out, with the reason shown: a member with several binaries (`--bin` cannot be chosen per
-member: report it alone with `-p` and `--bin`), and, when `--by module`, `--by file` or
-`--duplicates` is given, a member that builds no binary. All members' dependency trees are
+member: report it alone with `-p` and `--bin`), and, when `--by module`, `--by file`,
+`--by section` or `--duplicates` is given, a member that builds no binary. All members' dependency trees are
 read before the first build, so a member that cannot be examined stops the run before any
 time is spent; a build that fails stops the whole run. `--workspace` cannot be combined with
 `-p` or `--bin`. `--json` has the same `{"members": [...]}` shape as above, and each
@@ -550,6 +550,28 @@ own `target/` is not touched. How bytes are attributed:
   add up to the symbol bytes. If the binary has no line information at all (for example a
   `[profile]` override removes it), the command fails instead of printing an empty table.
 
+Want to know what the binary *file* is made of (code, constants, unwind tables, debug info)?
+Size by section:
+
+```sh
+cargo bonsai report --release --by section
+```
+
+Every section is listed, largest first, from the file's own section table (nothing is
+rebuilt). Sections with the same name are summed (on macOS `__const` exists in both
+`__TEXT` and `__DATA_CONST`); all `.debug_*` sections are one `(debug info)` row; and
+`(other)` is what no section covers (headers and padding; on macOS also the symbol and string tables, which ELF
+lists as sections of their own), so the
+rows add up to the file size. The names are the platform's own: `.text`, `.rodata`,
+`.eh_frame` on Linux (ELF) and `__text`, `__const`, `__eh_frame` on macOS (Mach-O).
+Sections that take no room in the file (`.bss`) are not listed. `--top` does not cut this
+table. With `--json` it is a separate `sections` object that appears only with this option.
+
+When the unwind tables (`.eh_frame`) or the debug info are a tenth or more of the file, a
+`hint:` line points at the profile settings that may shrink them (`panic = "abort"`,
+`strip`, a lower `debug`). These are pointers, not promises: `panic = "abort"` changes how
+panics behave, and a section's size says nothing about what removing it would save.
+
 `--json` works with every command. The schema is separate from the internal types and
 pinned by tests. Durations are seconds rounded to milliseconds; sizes are byte counts,
 `null` when there is no binary to size:
@@ -572,6 +594,10 @@ cargo bonsai --json report --release | jq '.dependencies[0]'
 - `--by file` reads line tables from the ELF on Linux and from a `.dSYM` on macOS; other
   platforms are not supported. Data (statics, strings) has no line entry, so it is listed
   under `(no line info)`.
+- `--by section` sizes the file, not the program in memory: sections without file contents
+  (`.bss`) are left out, and a binary that was stripped or linked with split debug info
+  shows little or no `(debug info)`. The hints only look at `.eh_frame` and debug info, and
+  only with a fixed threshold of a tenth of the file.
 - `why` supports macOS and Linux only. Linux needs a rustup toolchain that ships
   `rust-lld`.
 - The feature lists in `time` and `report` come from `cargo build --timings`, which only

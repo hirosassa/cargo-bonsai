@@ -196,6 +196,8 @@ enum SizeBy {
     Module,
     /// List the biggest source files, from DWARF line tables (a rebuild with line info)
     File,
+    /// List what the binary file is made of, by section (`.text`, `.eh_frame`, debug info, ...)
+    Section,
 }
 
 /// What a command produced, before it is rendered as text or JSON.
@@ -478,9 +480,13 @@ fn report_built(
         .map(symbols::sizes_by_crate)
         .transpose()?;
     let module_depth = matches!(by, SizeBy::Module).then(|| usize::from(depth.unwrap_or(2)));
+    let by_section = matches!(by, SizeBy::Section);
     let detail = match built.binary.as_deref() {
         Some(binary) => {
             let mut detail = Detail::of(binary, module_depth, duplicates)?;
+            if by_section {
+                detail.sections = Some(symbols::sizes_by_section(binary)?);
+            }
             if by_file {
                 detail.files = Some(lines::sizes_by_file(
                     binary,
@@ -491,8 +497,8 @@ fn report_built(
             }
             detail
         }
-        None if module_depth.is_some() || by_file || duplicates => {
-            return Err("`--by module`, `--by file` and `--duplicates` need a binary to size, but this package builds none".into());
+        None if module_depth.is_some() || by_file || by_section || duplicates => {
+            return Err("`--by module`, `--by file`, `--by section` and `--duplicates` need a binary to size, but this package builds none".into());
         }
         None => Detail::default(),
     };
