@@ -12,6 +12,7 @@ use crate::dep_features::Place;
 use crate::detail::Detail;
 use crate::diff::{self, Diff, Kind, Verdict};
 use crate::duplicates::{self, Duplicates, Saving, Unify};
+use crate::incremental::Incremental;
 use crate::kinds::{self, ByKind, KindTotal, UnitKind};
 use crate::parallelism::{Limit, Parallelism};
 use crate::suggest::{self, Suggestions};
@@ -195,6 +196,60 @@ pub fn time_analysis(
                 })
                 .collect(),
         }),
+    })
+}
+
+#[derive(Serialize)]
+struct RecompiledJson {
+    name: String,
+    version: String,
+    /// What the unit builds, e.g. `app "bin"`; empty for a plain library.
+    target: String,
+    seconds: f64,
+}
+
+/// What `time --incremental` prints; separate from [`Time`] so that one does not change the other.
+#[derive(Serialize)]
+struct IncrementalJson {
+    touched: String,
+    total_seconds: f64,
+    /// Units recompiled, whatever `top` lists.
+    recompiled_units: usize,
+    fresh_units: usize,
+    chain_seconds: f64,
+    /// Rebuild time the longest chain does not explain (an estimate; the link is inside a unit).
+    link_and_other_seconds: f64,
+    link_may_dominate: bool,
+    /// The `top` slowest recompiled units, slowest first.
+    recompiled: Vec<RecompiledJson>,
+}
+
+/// # Errors
+/// Fails only if serialisation does.
+pub fn time_incremental(
+    result: &Incremental,
+    touched: &str,
+    top: usize,
+) -> Result<String, serde_json::Error> {
+    to_string(&IncrementalJson {
+        touched: touched.to_owned(),
+        total_seconds: rounded(result.total_seconds),
+        recompiled_units: result.recompiled.len(),
+        fresh_units: result.fresh,
+        chain_seconds: rounded(result.chain_seconds),
+        link_and_other_seconds: rounded(result.other_seconds()),
+        link_may_dominate: result.link_may_dominate(),
+        recompiled: result
+            .recompiled
+            .iter()
+            .take(top)
+            .map(|u| RecompiledJson {
+                name: u.name.clone(),
+                version: u.version.clone(),
+                target: u.target.clone(),
+                seconds: rounded(u.seconds),
+            })
+            .collect(),
     })
 }
 
@@ -2362,5 +2417,28 @@ mod tests {
             .collect();
         keys.sort_unstable();
         assert_eq!(keys, ["build_seconds", "critical_path", "units"]);
+    }
+    #[test]
+    fn time_incremental_json_is_pinned() {
+        let timings = test_support::analysis_sample();
+        let result = crate::incremental::analyze(&timings, 6.5, 2).unwrap();
+
+        let value = parsed(&time_incremental(&result, "src/main.rs", 1).unwrap());
+
+        assert_eq!(
+            value,
+            json!({
+                "touched": "src/main.rs",
+                "total_seconds": 6.5,
+                "recompiled_units": 4,
+                "fresh_units": 2,
+                "chain_seconds": 6.0,
+                "link_and_other_seconds": 0.5,
+                "link_may_dominate": false,
+                "recompiled": [
+                    {"name": "slow", "version": "1.0.0", "target": "", "seconds": 4.0}
+                ]
+            })
+        );
     }
 }
