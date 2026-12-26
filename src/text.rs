@@ -6,6 +6,7 @@ use crate::cost::Cost;
 use crate::detail::Detail;
 use crate::diff::{Compared, DependencyChange, Diff, Kind, Verdict, Violation};
 use crate::duplicates::{self, DuplicateCrate, Duplicates, Saving, Unify, VersionUse};
+use crate::incremental::Incremental;
 use crate::kinds::{self, ByKind, KindTotal, Rebuilt, SharedWithHost, UnitKind};
 use crate::lines::FileSizes;
 use crate::parallelism::{Limit, Parallelism};
@@ -185,6 +186,43 @@ pub fn time_analysis(
         .chain(parallelism.map(|p| parallelism_section(timings, p)))
         .collect();
     format!("{}\n{ANALYSIS_NOTE}", sections.join("\n"))
+}
+
+const INCREMENTAL_NOTE: &str = "measured once, so a rough guide: small rebuilds are noisy\nthe linker runs inside the last unit, so a link is counted in that unit's seconds; \"link and other\" is only what the longest chain leaves over (cargo's own work, mostly)\n";
+
+const LINK_HINT: &str = "the slowest unit ends in a link; if linking is what takes the time, a faster linker (lld, mold) or a lighter `debug` / `split-debuginfo` setting may help. Your current settings were not read, so check what you have first\n";
+
+/// Renders `time --incremental`: what a rebuild after touching `touched` recompiled, the
+/// `top` slowest of it, and what is left of the rebuild's time once the longest chain is
+/// taken out.
+#[must_use]
+pub fn time_incremental(result: &Incremental, touched: &str, top: usize) -> String {
+    let rows: Vec<String> = result
+        .recompiled
+        .iter()
+        .take(top)
+        .map(|u| format!("  {:>6.2}s  {}\n", u.seconds, u.label))
+        .collect();
+    let hidden = result.recompiled.len().saturating_sub(top);
+    let more = if hidden > 0 {
+        format!("  ... and {hidden} more\n")
+    } else {
+        String::new()
+    };
+    let hint = if result.link_may_dominate() {
+        LINK_HINT
+    } else {
+        ""
+    };
+    format!(
+        "rebuild after touching {touched}: {:.2}s\nrecompiled {} units, {} were up to date:\n{}{more}longest chain of recompiled units: {:.2}s\nlink and other (estimated): {:.2}s\n{hint}{INCREMENTAL_NOTE}",
+        result.total_seconds,
+        result.recompiled.len(),
+        result.fresh,
+        rows.concat(),
+        result.chain_seconds,
+        result.other_seconds(),
+    )
 }
 
 fn kind_rows(totals: &[KindTotal], whole: f64) -> String {
@@ -2641,5 +2679,45 @@ Run your tests after an edit: a build that passes does not prove the feature is 
         let out = time_analysis(&timings, None, Some(&measured));
 
         assert!(out.contains("not a promise"), "{out}");
+    }
+
+    #[test]
+    fn time_incremental_lists_units_and_the_remainder() {
+        let result = crate::incremental::analyze(&test_support::analysis_sample(), 7.0, 4).unwrap();
+
+        let out = time_incremental(&result, "src/main.rs", 2);
+
+        assert!(
+            out.starts_with("rebuild after touching src/main.rs: 7.00s\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("recompiled 4 units, 4 were up to date:"),
+            "{out}"
+        );
+        assert!(out.contains("    4.00s  slow v1.0.0\n"), "{out}");
+        assert!(out.contains("    2.00s  quick v1.0.0\n"), "{out}");
+        assert!(out.contains("  ... and 2 more\n"), "{out}");
+        assert!(
+            out.contains("longest chain of recompiled units: 6.00s\n"),
+            "{out}"
+        );
+        assert!(out.contains("link and other (estimated): 1.00s\n"), "{out}");
+        assert!(out.contains("measured once"), "{out}");
+        assert!(!out.contains("lld"), "{out}");
+    }
+
+    #[test]
+    fn time_incremental_hints_at_the_linker_only_when_a_binary_unit_dominates() {
+        let timings = test_support::timings_of(
+            r#"{"i":0,"name":"app","version":"0.1.0","mode":"todo","target":"app \"bin\"","features":[],"start":0.0,"duration":3.0,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null}"#,
+        );
+        let result = crate::incremental::analyze(&timings, 3.1, 0).unwrap();
+
+        let out = time_incremental(&result, "src/main.rs", 20);
+
+        assert!(out.contains("lld, mold"), "{out}");
+        assert!(out.contains("split-debuginfo"), "{out}");
+        assert!(out.contains("Your current settings were not read"), "{out}");
     }
 }

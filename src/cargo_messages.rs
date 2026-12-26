@@ -10,12 +10,15 @@ pub enum Error {
     NoBinary,
     #[error("several binaries were built ({0}); choose one with --bin")]
     SeveralBinaries(String),
+    #[error("no source file to touch was found in the build; choose one with --file")]
+    NoRootSource,
 }
 
 #[derive(Deserialize)]
 struct Target {
     name: String,
     kind: Vec<String>,
+    src_path: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +41,7 @@ struct Line {
     target: Option<Target>,
     executable: Option<PathBuf>,
     features: Option<Vec<String>>,
+    fresh: Option<bool>,
     message: Option<Diagnostic>,
 }
 
@@ -137,6 +141,43 @@ pub fn built_units(output: &str) -> Vec<BuiltUnit> {
     units
 }
 
+/// How many of the units a `--message-format json` build reported were up to date.
+#[must_use]
+pub fn fresh_units(output: &str) -> usize {
+    lines(output)
+        .filter(|l| l.reason == "compiler-artifact" && l.fresh == Some(true))
+        .count()
+}
+
+/// The package name of a `-p` spec such as `name`, `name@1.2` or `name:1.2`.
+fn spec_name(spec: &str) -> &str {
+    spec.split(['@', ':']).next().unwrap_or(spec)
+}
+
+/// The root source file of what the build was asked for: the last binary or library it
+/// produced (the root finishes after everything it depends on), narrowed to the packages in
+/// `packages` and to the binary `bin` when those are given.
+///
+/// # Errors
+/// Fails when no such target was built.
+pub fn root_source(output: &str, packages: &[String], bin: Option<&str>) -> Result<PathBuf, Error> {
+    lines(output)
+        .filter(|l| l.reason == "compiler-artifact")
+        .filter(|l| {
+            packages.is_empty()
+                || l.package_id
+                    .as_deref()
+                    .and_then(name_and_version)
+                    .is_some_and(|(name, _)| packages.iter().any(|spec| spec_name(spec) == name))
+        })
+        .filter_map(|l| l.target)
+        .filter(|t| !t.kind.iter().any(|k| k == "custom-build"))
+        .filter(|t| bin.is_none_or(|wanted| t.name == wanted && t.kind.iter().any(|k| k == "bin")))
+        .filter_map(|t| t.src_path)
+        .last()
+        .ok_or(Error::NoRootSource)
+}
+
 /// The linker's output as rustc reports it (`linker stderr: ...` / `linker stdout: ...`),
 /// one diagnostic per line block.
 ///
@@ -215,6 +256,85 @@ mod tests {
             binary(&format!("{APP}\n"), Some("other")).unwrap_err(),
             Error::NoBinary
         );
+    }
+
+    fn artifact(package: &str, name: &str, kind: &str, src: &str, fresh: bool) -> String {
+        format!(
+            r#"{{"reason":"compiler-artifact","package_id":"path+file:///t/{package}#0.1.0","target":{{"name":"{name}","kind":["{kind}"],"src_path":"{src}"}},"fresh":{fresh}}}"#
+        )
+    }
+
+    #[test]
+    fn counts_the_units_that_were_up_to_date() {
+        let output = format!(
+            "{}\n{}\n{}\n",
+            artifact("dep", "dep", "lib", "/t/dep/src/lib.rs", true),
+            artifact("app", "app", "bin", "/t/app/src/main.rs", false),
+            r#"{"reason":"build-finished","success":true}"#,
+        );
+
+        assert_eq!(fresh_units(&output), 1);
+    }
+
+    #[test]
+    fn the_root_source_is_the_last_target_built_not_its_build_script() {
+        let output = format!(
+            "{}\n{}\n{}\n",
+            artifact("dep", "dep", "lib", "/t/dep/src/lib.rs", true),
+            artifact("app", "app", "bin", "/t/app/src/main.rs", false),
+            artifact(
+                "app",
+                "build-script-build",
+                "custom-build",
+                "/t/app/build.rs",
+                false
+            ),
+        );
+
+        assert_eq!(
+            root_source(&output, &[], None).unwrap(),
+            PathBuf::from("/t/app/src/main.rs")
+        );
+    }
+
+    #[test]
+    fn the_root_source_can_be_narrowed_to_packages_and_a_binary() {
+        let output = format!(
+            "{}\n{}\n{}\n",
+            artifact("a", "a", "lib", "/t/a/src/lib.rs", false),
+            artifact("b", "tool", "bin", "/t/b/src/main.rs", false),
+            artifact("b", "other", "bin", "/t/b/src/bin/other.rs", false),
+        );
+
+        let by_package = root_source(&output, &["a".to_owned()], None).unwrap();
+        let by_bin = root_source(&output, &[], Some("tool")).unwrap();
+
+        assert_eq!(by_package, PathBuf::from("/t/a/src/lib.rs"));
+        assert_eq!(by_bin, PathBuf::from("/t/b/src/main.rs"));
+    }
+
+    #[test]
+    fn a_package_spec_with_a_version_selects_by_its_name() {
+        let output = format!(
+            "{}\n{}\n",
+            artifact("a", "a", "lib", "/t/a/src/lib.rs", false),
+            artifact("b", "b", "lib", "/t/b/src/lib.rs", false),
+        );
+
+        let found = root_source(&output, &["a@0.1.0".to_owned()], None).unwrap();
+
+        assert_eq!(found, PathBuf::from("/t/a/src/lib.rs"));
+    }
+
+    #[test]
+    fn no_target_to_touch_is_an_error() {
+        let output = artifact("a", "a", "lib", "/t/a/src/lib.rs", false);
+
+        assert_eq!(
+            root_source(&output, &["z".to_owned()], None).unwrap_err(),
+            Error::NoRootSource
+        );
+        assert_eq!(root_source("", &[], None).unwrap_err(), Error::NoRootSource);
     }
 
     #[test]

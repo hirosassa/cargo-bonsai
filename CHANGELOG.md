@@ -17,6 +17,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   crate took no time. `time --parallelism`: concurrency over the build, thread
   utilization, the longest idle stretches and whether the build is CPU-bound or limited by
   the dependency chain. Both are opt-in; the default `time` output and JSON are unchanged.
+- `time --incremental`: build, touch one source file (`--file`, by default the root of the
+  binary or library) and build again, and show which units the rebuild recompiled, how
+  many were up to date, and the time the longest chain does not explain as `link and other
+  (estimated)`. Both builds use a throw-away target directory and the touched file's
+  modification time is restored afterwards. Opt-in and exclusive with `--sections`, `--by`,
+  `--what-if`, `--parallelism` and `--cmd`; the default `time` output and JSON are unchanged.
 - `time --cmd check|test`: take the timings from `cargo check` (metadata-only units) or
   `cargo test --no-run` (test targets get their own units) instead of `cargo build`.
   Opt-in; the default is `build` and the output is unchanged.

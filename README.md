@@ -14,6 +14,7 @@ cargo bonsai time                         which crates take the longest to compi
 cargo bonsai time --what-if <crate>       how much shorter would the build get without it?
 cargo bonsai time --parallelism           were the threads busy, or waiting on dependencies?
 cargo bonsai time --cmd check|test        the same for `cargo check` / `cargo test --no-run`
+cargo bonsai time --incremental           what does a rebuild after touching one file cost?
 cargo bonsai report                       what does each direct dependency cost?
 cargo bonsai why <symbol>                 what keeps this symbol in the binary?
 cargo bonsai ablate -p <crate>            what does each feature of a crate cost?
@@ -128,6 +129,48 @@ their own schema (`what_if` and `parallelism`, each present only when asked for)
 default `time` schema is not touched. The chain is computed from the dependency edges
 alone, as if there were threads to spare, so its "before" is not the observed
 critical path (shown by plain `time`) and the saving is a rough guide, not a promise.
+
+### `time --incremental`: what does a rebuild cost?
+
+The clean builds above say little about the edit-build loop. `--incremental` builds once,
+touches a source file, builds again and shows what the second build had to do:
+
+```
+$ cargo bonsai time --incremental
+rebuild after touching /path/to/app/src/main.rs: 1.84s
+recompiled 1 units, 212 were up to date:
+    1.71s  app v0.1.0 @ app "bin"
+longest chain of recompiled units: 1.71s
+link and other (estimated): 0.13s
+```
+
+- Both builds go into a throw-away target directory, so your `target/` is left alone.
+- The touch changes the file's modification time only; its contents are not read or written,
+  and the time is put back when the measurement ends, also when a build fails. A process
+  that is killed outright (Ctrl-C, `kill -9`, power loss) cannot put it back; the file is
+  unchanged, and the only effect is that cargo rebuilds what depends on it next time.
+- The file is `--file <path>`, or by default the root source of what was built: the last
+  binary or library target (narrowed by `-p` and `--bin`). A file that is not part of the
+  build recompiles nothing, which is reported as an error.
+- `--release`, `-p`, `--bin`, `--features` and the other build flags work as in `time`.
+  `--top` limits the units listed.
+- Opt-in and exclusive with `--sections`, `--by`, `--what-if`, `--parallelism` and `--cmd`.
+  `--json` has its own schema (`touched`, `total_seconds`, `recompiled_units`, `recompiled`, `fresh_units`,
+  `chain_seconds`, `link_and_other_seconds`, `link_may_dominate`); the default `time`
+  output is unchanged.
+
+**How the numbers are found** (checked against real cargo): the timing report of the second
+build lists only the units cargo recompiled, so it is the answer by itself; units that were
+up to date are counted from cargo's JSON messages (`fresh`). **The link is not a separate
+item.** The linker runs inside the last unit of a binary (or dynamic library), and that unit's
+seconds include it (a linker slowed by two seconds showed up as a unit of 2.3s). So `link
+and other (estimated)` is the whole rebuild's wall-clock time minus the longest chain of
+recompiled units: mostly cargo's own work (fingerprinting, starting rustc), and zero when
+the units overlap more than that. When the slowest unit is a binary (dynamic libraries are not recognised: cargo does not name their crate type) taking at least half of
+the rebuild, the output suggests looking at the linker (`lld`, `mold`) and at `debug` /
+`split-debuginfo`; it does not read your current settings, so it is a pointer, not a
+diagnosis. One build per side makes the numbers a rough guide: a rebuild of a few hundred
+milliseconds varies a lot between runs.
 
 ### `time --cmd`: check and test builds
 
@@ -737,6 +780,11 @@ cargo bonsai --json report --release | jq '.dependencies[0]'
   `time --parallelism` says which case you are in. The 80% line for "CPU-bound" is a rule
   of thumb, and the thread count is `--jobs` or the machine's parallelism, not cargo's
   `build.jobs` / `CARGO_BUILD_JOBS`, so pass `--jobs` when those are set. An unknown crate is only noticed after the build has run.
+- `time --incremental` times one rebuild after one touched file, once. The link cannot be
+  told apart from the compile of the unit it belongs to (cargo's report has no entry for
+  it), so `link and other` is an estimate (the rebuild's time minus the longest chain of
+  units), and it is not the link time. A process killed without a chance to clean up
+  leaves the touched file's modification time moved forward (never its contents).
 - A debug build is the default. Pass `--release` when the sizes matter.
 - `--by file` reads line tables from the ELF on Linux and from a `.dSYM` on macOS; other
   platforms are not supported. Data (statics, strings) has no line entry, so it is listed

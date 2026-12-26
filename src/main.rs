@@ -14,10 +14,12 @@ use cargo_bonsai::dep_graph;
 use cargo_bonsai::detail::Detail;
 use cargo_bonsai::diff::{self, Gate};
 use cargo_bonsai::duplicates;
+use cargo_bonsai::incremental;
 use cargo_bonsai::json;
 use cargo_bonsai::kinds::{self, KindSeconds};
 use cargo_bonsai::lines;
 use cargo_bonsai::parallelism;
+use cargo_bonsai::rebuild;
 use cargo_bonsai::suggest;
 use cargo_bonsai::symbols;
 use cargo_bonsai::text;
@@ -202,9 +204,25 @@ struct TimeShow {
     /// Instead of the table, show how many units ran at once, how busy the threads were and where the build sat idle
     #[arg(long, conflicts_with_all = ["sections", "by"])]
     parallelism: bool,
+    #[command(flatten)]
+    rebuild: RebuildFlags,
     /// Which cargo command to take the timings from: `check` shows metadata-only units, `test` adds the test targets
     #[arg(long, value_enum, default_value_t)]
     cmd: cargo_build::BuildCmd,
+}
+
+/// `time --incremental` and the flags that only it takes.
+#[derive(Args)]
+struct RebuildFlags {
+    /// Instead of the table, build, touch one source file and build again, and show what the rebuild recompiled and how long it took
+    #[arg(long, conflicts_with_all = ["sections", "by", "what_if", "parallelism", "cmd"])]
+    incremental: bool,
+    /// With `--incremental`, the file to touch (default: the root source of the binary or library)
+    #[arg(long, value_name = "PATH", requires = "incremental")]
+    file: Option<PathBuf>,
+    /// With `--incremental`, the binary to build when the package has several
+    #[arg(long, requires = "incremental")]
+    bin: Option<String>,
 }
 
 /// How `time` groups the units.
@@ -237,6 +255,7 @@ enum Outcome {
         Option<whatif::WhatIf>,
         Option<parallelism::Parallelism>,
     ),
+    TimeIncremental(incremental::Incremental, String, usize),
     TimeByKind(
         timings::Timings,
         kinds::ProcMacroFlags,
@@ -281,7 +300,25 @@ fn default_threads() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
 }
 
+fn run_incremental(show: &TimeShow, options: &TimeOptions) -> Result<Outcome, Box<dyn Error>> {
+    let rebuilt = rebuild::run(
+        options,
+        show.rebuild.bin.as_deref(),
+        show.rebuild.file.as_deref(),
+    )?;
+    let timings = timings::parse(&rebuilt.timings_html)?;
+    let result = incremental::analyze(&timings, rebuilt.total_seconds, rebuilt.fresh)?;
+    Ok(Outcome::TimeIncremental(
+        result,
+        rebuilt.touched.display().to_string(),
+        show.top,
+    ))
+}
+
 fn run_time(show: &TimeShow, options: &TimeOptions) -> Result<Outcome, Box<dyn Error>> {
+    if show.rebuild.incremental {
+        return run_incremental(show, options);
+    }
     // `None` for the plain table, `Some(host_deps)` for `--by kind`.
     let by_kind_with_host_deps = show.by.map(|TimeBy::Kind| show.host_deps);
     // Cheap and able to fail on a bad `--manifest-path`: do it before the build.
@@ -700,6 +737,12 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
         )),
         (Outcome::TimeAnalysis(timings, what_if, measured), true) => {
             json::time_analysis(timings, what_if.as_ref(), measured.as_ref())
+        }
+        (Outcome::TimeIncremental(result, touched, top), false) => {
+            Ok(text::time_incremental(result, touched, *top))
+        }
+        (Outcome::TimeIncremental(result, touched, top), true) => {
+            json::time_incremental(result, touched, *top)
         }
         (Outcome::TimeByKind(timings, flags, sides, top), false) => Ok(text::time_by_kind(
             &kinds::by_kind_with_sides(timings, flags, sides, *top),
