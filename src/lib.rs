@@ -16,6 +16,7 @@ pub mod duplicates;
 pub mod json;
 pub mod kinds;
 pub mod lines;
+pub mod parallelism;
 pub mod project_copy;
 pub mod suggest;
 pub mod symbols;
@@ -25,6 +26,7 @@ pub mod tree;
 mod tree_lines;
 pub mod unification;
 pub mod unused;
+pub mod whatif;
 pub mod why_live;
 pub mod workspace;
 
@@ -36,6 +38,19 @@ mod test_support {
     /// Parses unit JSON objects (comma-separated, as inside `UNIT_DATA = [..]`) into `Timings`.
     pub(crate) fn timings_of(units_json: &str) -> Timings {
         timings::parse(&format!("const UNIT_DATA = [{units_json}];\n")).unwrap()
+    }
+
+    /// For `time --what-if` / `--parallelism` output: 0 (1s) -> 1 (4s) -> 3 (1s) is the longest
+    /// chain; 0 -> 2 (2s) -> 3 the shorter one.
+    pub(crate) fn analysis_sample() -> Timings {
+        timings_of(
+            r#"
+        {"i":0,"name":"root","version":"1.0.0","mode":"todo","target":"","features":[],"start":0.0,"duration":1.0,"unblocked_units":[1,2],"unblocked_rmeta_units":[],"sections":null},
+        {"i":1,"name":"slow","version":"1.0.0","mode":"todo","target":"","features":[],"start":1.0,"duration":4.0,"unblocked_units":[3],"unblocked_rmeta_units":[],"sections":null},
+        {"i":2,"name":"quick","version":"1.0.0","mode":"todo","target":"","features":[],"start":1.0,"duration":2.0,"unblocked_units":[3],"unblocked_rmeta_units":[],"sections":null},
+        {"i":3,"name":"app","version":"1.0.0","mode":"todo","target":"","features":[],"start":5.0,"duration":1.0,"unblocked_units":[],"unblocked_rmeta_units":[],"sections":null}
+    "#,
+        )
     }
 
     /// A two-report diff: `a` grows (+0.5s, +1 KiB) and a dependency `new` appears.

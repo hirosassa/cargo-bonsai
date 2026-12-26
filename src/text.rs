@@ -8,12 +8,14 @@ use crate::diff::{DependencyChange, Diff, Kind, Verdict, Violation};
 use crate::duplicates::{self, DuplicateCrate, Duplicates, Saving, Unify, VersionUse};
 use crate::kinds::{self, ByKind, KindTotal, Rebuilt, SharedWithHost, UnitKind};
 use crate::lines::FileSizes;
+use crate::parallelism::{Limit, Parallelism};
 use crate::suggest::{self, Change, Suggestions};
 use crate::symbols::{self, SectionSizes};
 use crate::timings::{Timings, Unit};
 use crate::tree::Chain;
 use crate::unification::KeptOn;
 use crate::unused::{self, Unused};
+use crate::whatif::{Chain as Longest, WhatIf};
 use crate::why_live;
 use crate::workspace::{Status, Workspace};
 
@@ -91,6 +93,98 @@ fn render_time(timings: &Timings, top: usize, sections: bool) -> String {
         timings.total(),
         path.join(" -> ")
     )
+}
+
+const ANALYSIS_NOTE: &str =
+    "estimates from wall-clock timings of one build, not a promise of what a rebuild would do\n";
+
+/// How many units an idle stretch names before saying `+N more`.
+const IDLE_UNITS_SHOWN: usize = 3;
+
+fn chain_labels(timings: &Timings, chain: &Longest) -> String {
+    timings.labels(&chain.path).join(" -> ")
+}
+
+fn what_if_section(timings: &Timings, what_if: &WhatIf) -> String {
+    let units = what_if.matched.len();
+    let plural = if units == 1 { "unit" } else { "units" };
+    format!(
+        "what if `{}` took no time ({units} {plural} set to zero)?\n  longest dependency chain: {:.2}s -> {:.2}s (saves {:.2}s)\n  before: {}\n  after:  {}\n",
+        what_if.query,
+        what_if.before.seconds,
+        what_if.after.seconds,
+        what_if.saved(),
+        chain_labels(timings, &what_if.before),
+        chain_labels(timings, &what_if.after),
+    )
+}
+
+fn parallelism_section(timings: &Timings, p: &Parallelism) -> String {
+    let levels: Vec<String> = p
+        .seconds_by_level()
+        .iter()
+        .map(|(running, seconds)| format!("{running}: {seconds:.2}s"))
+        .collect();
+    let idle: Vec<String> = p
+        .idle
+        .iter()
+        .map(|i| {
+            let names: Vec<String> = i
+                .units
+                .iter()
+                .filter_map(|n| timings.unit(*n))
+                .map(|u| format!("{} v{}", u.name, u.version))
+                .collect();
+            let more = names.len().saturating_sub(IDLE_UNITS_SHOWN);
+            let mut shown = names;
+            shown.truncate(IDLE_UNITS_SHOWN);
+            if more > 0 {
+                shown.push(format!("+{more} more"));
+            }
+            let what = if shown.is_empty() {
+                "nothing running".to_owned()
+            } else {
+                shown.join(", ")
+            };
+            format!(
+                "    {:>6.2}s  {:.2}s - {:.2}s  {what}\n",
+                i.seconds(),
+                i.from,
+                i.to
+            )
+        })
+        .collect();
+    let verdict = match p.limit {
+        Limit::Cpu => "CPU-bound: most threads were busy most of the time",
+        Limit::DependencyChain => {
+            "limited by the dependency chain: threads sat idle waiting for dependencies"
+        }
+    };
+    format!(
+        "parallelism over {:.2}s on {} threads:\n  average {:.2} units at once ({:.0}% of the threads), peak {}\n  seconds by number of units running: {}\n  longest stretches with at most 1 unit running:\n{}  verdict: {verdict}\n",
+        p.build_seconds,
+        p.threads,
+        p.average,
+        p.utilization * 100.0,
+        p.peak,
+        levels.join("  "),
+        idle.concat(),
+    )
+}
+
+/// Renders the `time --what-if` and `time --parallelism` analyses, whichever were asked for.
+#[must_use]
+pub fn time_analysis(
+    timings: &Timings,
+    what_if: Option<&WhatIf>,
+    parallelism: Option<&Parallelism>,
+) -> String {
+    let sections: Vec<String> = what_if
+        .map(|w| what_if_section(timings, w))
+        .into_iter()
+        .chain(parallelism.map(|p| parallelism_section(timings, p)))
+        .collect();
+    format!("{}\n{ANALYSIS_NOTE}", sections.join("\n"))
 }
 
 fn kind_rows(totals: &[KindTotal], whole: f64) -> String {
@@ -1144,7 +1238,7 @@ pub fn diff(diff: &Diff, verdict: Option<&Verdict>, top: usize) -> String {
 #[expect(clippy::unwrap_used, reason = "test code")]
 mod tests {
     use super::*;
-    use crate::test_support::timings_of;
+    use crate::test_support::{self, timings_of};
 
     fn kind_sample() -> Timings {
         timings_of(
@@ -2190,5 +2284,65 @@ Run your tests after an edit: a build that passes does not prove the feature is 
         );
         assert!(!text.contains("No edit for"), "{text}");
         assert!(text.contains("Run your tests"), "{text}");
+    }
+
+    #[test]
+    fn what_if_text_shows_the_saving_the_count_and_both_chains() {
+        let timings = test_support::analysis_sample();
+        let result = crate::whatif::what_if(&timings, "slow").unwrap();
+
+        let out = time_analysis(&timings, Some(&result), None);
+
+        assert!(
+            out.contains("what if `slow` took no time (1 unit set to zero)?"),
+            "{out}"
+        );
+        assert!(out.contains("6.00s -> 4.00s (saves 2.00s)"), "{out}");
+        assert!(
+            out.contains("before: root v1.0.0 -> slow v1.0.0 -> app v1.0.0"),
+            "{out}"
+        );
+        assert!(
+            out.contains("after:  root v1.0.0 -> quick v1.0.0 -> app v1.0.0"),
+            "{out}"
+        );
+        assert!(!out.contains("parallelism"), "{out}");
+    }
+
+    #[test]
+    fn parallelism_text_shows_the_figures_the_idle_stretches_and_the_verdict() {
+        let timings = test_support::analysis_sample();
+        let measured = crate::parallelism::measure(&timings, 4, 2).unwrap();
+
+        let out = time_analysis(&timings, None, Some(&measured));
+
+        assert!(
+            out.contains("parallelism over 6.00s on 4 threads:"),
+            "{out}"
+        );
+        assert!(
+            out.contains("average 1.33 units at once (33% of the threads), peak 2"),
+            "{out}"
+        );
+        assert!(out.contains("1: 4.00s  2: 2.00s"), "{out}");
+        assert!(
+            out.contains("3.00s - 6.00s  slow v1.0.0, app v1.0.0"),
+            "{out}"
+        );
+        assert!(
+            out.contains("verdict: limited by the dependency chain"),
+            "{out}"
+        );
+        assert!(!out.contains("what if"), "{out}");
+    }
+
+    #[test]
+    fn analysis_text_says_the_numbers_are_estimates() {
+        let timings = test_support::analysis_sample();
+        let measured = crate::parallelism::measure(&timings, 4, 2).unwrap();
+
+        let out = time_analysis(&timings, None, Some(&measured));
+
+        assert!(out.contains("not a promise"), "{out}");
     }
 }

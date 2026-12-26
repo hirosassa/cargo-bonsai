@@ -13,12 +13,14 @@ use crate::detail::Detail;
 use crate::diff::{self, Diff, Kind, Verdict};
 use crate::duplicates::{self, Duplicates, Saving, Unify};
 use crate::kinds::{self, ByKind, KindTotal, UnitKind};
+use crate::parallelism::{Limit, Parallelism};
 use crate::suggest::{self, Suggestions};
 use crate::symbols;
 use crate::timings::Timings;
 use crate::tree::Chain;
 use crate::unification;
 use crate::unused::{self, Unused};
+use crate::whatif::WhatIf;
 use crate::why_live;
 use crate::workspace::{Status, Workspace};
 
@@ -91,6 +93,109 @@ struct Time {
 /// Fails only if serialisation does.
 pub fn time(timings: &Timings, top: usize) -> Result<String, serde_json::Error> {
     render_time(timings, top, false)
+}
+
+#[derive(Serialize)]
+struct WhatIfJson {
+    /// The crate asked for: a name, or `name@version`.
+    query: String,
+    /// Units of that crate that were set to zero.
+    units: usize,
+    before_seconds: f64,
+    after_seconds: f64,
+    saved_seconds: f64,
+    before_path: Vec<String>,
+    after_path: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct LevelJson {
+    running: usize,
+    seconds: f64,
+}
+
+#[derive(Serialize)]
+struct IdleJson {
+    from: f64,
+    to: f64,
+    seconds: f64,
+    units: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ParallelismJson {
+    threads: usize,
+    average: f64,
+    peak: usize,
+    /// Fraction (0 to 1) of the threads kept busy on average.
+    utilization: f64,
+    /// `cpu` or `dependency_chain`.
+    limit: &'static str,
+    seconds_by_level: Vec<LevelJson>,
+    /// Longest stretches with at most one unit running, longest first.
+    idle: Vec<IdleJson>,
+}
+
+/// What `time --what-if` / `time --parallelism` print; separate from [`Time`] so that one
+/// does not change the other.
+#[derive(Serialize)]
+struct TimeAnalysis {
+    build_seconds: f64,
+    /// Only with `--what-if`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    what_if: Option<WhatIfJson>,
+    /// Only with `--parallelism`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallelism: Option<ParallelismJson>,
+}
+
+/// # Errors
+/// Fails only if serialisation does.
+pub fn time_analysis(
+    timings: &Timings,
+    what_if: Option<&WhatIf>,
+    parallelism: Option<&Parallelism>,
+) -> Result<String, serde_json::Error> {
+    to_string(&TimeAnalysis {
+        build_seconds: rounded(timings.total()),
+        what_if: what_if.map(|w| WhatIfJson {
+            query: w.query.clone(),
+            units: w.matched.len(),
+            before_seconds: rounded(w.before.seconds),
+            after_seconds: rounded(w.after.seconds),
+            saved_seconds: rounded(w.saved()),
+            before_path: timings.labels(&w.before.path),
+            after_path: timings.labels(&w.after.path),
+        }),
+        parallelism: parallelism.map(|p| ParallelismJson {
+            threads: p.threads,
+            average: rounded(p.average),
+            peak: p.peak,
+            utilization: rounded(p.utilization),
+            limit: match p.limit {
+                Limit::Cpu => "cpu",
+                Limit::DependencyChain => "dependency_chain",
+            },
+            seconds_by_level: p
+                .seconds_by_level()
+                .into_iter()
+                .map(|(running, seconds)| LevelJson {
+                    running,
+                    seconds: rounded(seconds),
+                })
+                .collect(),
+            idle: p
+                .idle
+                .iter()
+                .map(|i| IdleJson {
+                    from: rounded(i.from),
+                    to: rounded(i.to),
+                    seconds: rounded(i.seconds()),
+                    units: timings.labels(&i.units),
+                })
+                .collect(),
+        }),
+    })
 }
 
 #[derive(Serialize)]
@@ -1273,7 +1378,7 @@ mod tests {
     use super::*;
     use crate::breakdown::breakdown;
     use crate::dep_graph::parse;
-    use crate::test_support::timings_of;
+    use crate::test_support::{self, timings_of};
 
     fn sample_suggestions() -> crate::suggest::Suggestions {
         use crate::ablate::Delta;
@@ -2111,5 +2216,69 @@ mod tests {
             json!({"package": "ext", "key": "ext", "feature": "heavy",
                    "places": ["member", "workspace_root"]})
         );
+    }
+
+    #[test]
+    fn time_analysis_json_is_pinned() {
+        let timings = test_support::analysis_sample();
+        let what_if = crate::whatif::what_if(&timings, "slow").unwrap();
+        let measured = crate::parallelism::measure(&timings, 4, 1).unwrap();
+
+        let value = parsed(&time_analysis(&timings, Some(&what_if), Some(&measured)).unwrap());
+
+        assert_eq!(
+            value,
+            json!({
+                "build_seconds": 6.0,
+                "what_if": {
+                    "query": "slow",
+                    "units": 1,
+                    "before_seconds": 6.0,
+                    "after_seconds": 4.0,
+                    "saved_seconds": 2.0,
+                    "before_path": ["root v1.0.0", "slow v1.0.0", "app v1.0.0"],
+                    "after_path": ["root v1.0.0", "quick v1.0.0", "app v1.0.0"]
+                },
+                "parallelism": {
+                    "threads": 4,
+                    "average": 1.333,
+                    "peak": 2,
+                    "utilization": 0.333,
+                    "limit": "dependency_chain",
+                    "seconds_by_level": [
+                        {"running": 1, "seconds": 4.0},
+                        {"running": 2, "seconds": 2.0}
+                    ],
+                    "idle": [
+                        {"from": 3.0, "to": 6.0, "seconds": 3.0, "units": ["slow v1.0.0", "app v1.0.0"]}
+                    ]
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn time_analysis_json_has_only_the_parts_asked_for() {
+        let timings = test_support::analysis_sample();
+        let what_if = crate::whatif::what_if(&timings, "slow").unwrap();
+
+        let value = parsed(&time_analysis(&timings, Some(&what_if), None).unwrap());
+
+        assert!(value.get("what_if").is_some());
+        assert!(value.get("parallelism").is_none());
+    }
+
+    #[test]
+    fn plain_time_json_keeps_its_keys_whatever_the_analyses_add() {
+        let value = parsed(&time(&test_support::analysis_sample(), 10).unwrap());
+
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["build_seconds", "critical_path", "units"]);
     }
 }

@@ -128,19 +128,41 @@ pub fn parse(html: &str) -> Result<Timings, ParseError> {
     })
 }
 
+/// How a unit releases one that was waiting for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Release {
+    /// When the unit has finished.
+    Done,
+    /// When the unit's metadata is ready, i.e. its front end has finished.
+    Metadata,
+}
+
 impl Unit {
-    /// When `target` could start thanks to this unit, if it was waiting for it.
-    fn ready_time_for(&self, target: usize) -> Option<f64> {
+    /// How this unit releases `target`, if `target` was waiting for it.
+    pub(crate) fn release_of(&self, target: usize) -> Option<Release> {
         if self.unblocks.contains(&target) {
-            Some(self.end())
+            Some(Release::Done)
         } else if self.unblocks_metadata.contains(&target) {
-            Some(self.start + self.frontend.unwrap_or(self.duration))
+            Some(Release::Metadata)
         } else {
             None
         }
     }
 
-    fn end(&self) -> f64 {
+    /// Seconds after the unit starts at which its metadata is ready.
+    pub(crate) fn metadata_len(&self) -> f64 {
+        self.frontend.unwrap_or(self.duration)
+    }
+
+    /// When `target` could start thanks to this unit, if it was waiting for it.
+    fn ready_time_for(&self, target: usize) -> Option<f64> {
+        self.release_of(target).map(|release| match release {
+            Release::Done => self.end(),
+            Release::Metadata => self.start + self.metadata_len(),
+        })
+    }
+
+    pub(crate) fn end(&self) -> f64 {
         self.start + self.duration
     }
 }
@@ -170,7 +192,23 @@ impl Timings {
     pub fn critical_units(&self) -> Vec<&Unit> {
         self.critical_path()
             .iter()
-            .filter_map(|i| self.units.iter().find(|u| u.index == *i))
+            .filter_map(|i| self.unit(*i))
+            .collect()
+    }
+
+    /// The unit with this report index.
+    #[must_use]
+    pub fn unit(&self, index: usize) -> Option<&Unit> {
+        self.units.iter().find(|u| u.index == index)
+    }
+
+    /// How the units with these report indexes are shown, in order; unknown indexes are skipped.
+    #[must_use]
+    pub fn labels(&self, indexes: &[usize]) -> Vec<String> {
+        indexes
+            .iter()
+            .filter_map(|i| self.unit(*i))
+            .map(ToString::to_string)
             .collect()
     }
 
