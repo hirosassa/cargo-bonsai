@@ -459,24 +459,33 @@ fn per_member<T>(workspace: &Workspace<T>, render: impl Fn(&T) -> String) -> Str
         .join("\n")
 }
 
-/// Renders the builds `ablate --plan --workspace` would run, member by member.
-#[must_use]
-pub fn ablate_plan_workspace(workspace: &Workspace<Plan>) -> String {
+/// Renders each member's plan, then the builds they add up to across the members that run.
+fn plan_per_member<T>(
+    workspace: &Workspace<T>,
+    build_count: impl Fn(&T) -> usize,
+    render: impl Fn(&T) -> String,
+) -> String {
     let (builds, members) =
         workspace
             .members
             .iter()
             .fold((0_usize, 0_usize), |(builds, members), m| match &m.status {
                 Status::Done(plan) => (
-                    builds.saturating_add(plan.builds.len()),
+                    builds.saturating_add(build_count(plan)),
                     members.saturating_add(1),
                 ),
                 Status::Skipped(_) => (builds, members),
             });
     format!(
         "{}\n{builds} builds across {members} members (nothing was built).\n",
-        per_member(workspace, ablate_plan)
+        per_member(workspace, render)
     )
+}
+
+/// Renders the builds `ablate --plan --workspace` would run, member by member.
+#[must_use]
+pub fn ablate_plan_workspace(workspace: &Workspace<Plan>) -> String {
+    plan_per_member(workspace, |plan| plan.builds.len(), ablate_plan)
 }
 
 /// Renders `ablate` for every member of the workspace.
@@ -1404,21 +1413,7 @@ pub fn tune_workspace(workspace: &Workspace<crate::tune::Tuning>) -> String {
 /// Renders the builds `tune --plan --workspace` would run, member by member.
 #[must_use]
 pub fn tune_plan_workspace(workspace: &Workspace<crate::tune::Plan>) -> String {
-    let (builds, members) =
-        workspace
-            .members
-            .iter()
-            .fold((0_usize, 0_usize), |(builds, members), m| match &m.status {
-                Status::Done(plan) => (
-                    builds.saturating_add(plan.builds.len()),
-                    members.saturating_add(1),
-                ),
-                Status::Skipped(_) => (builds, members),
-            });
-    format!(
-        "{}\n{builds} builds across {members} members (nothing was built).\n",
-        per_member(workspace, tune_plan)
-    )
+    plan_per_member(workspace, |plan| plan.builds.len(), tune_plan)
 }
 
 fn markdown_dependencies(lines: &mut Vec<String>, diff: &Diff, top: usize) {

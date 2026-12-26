@@ -137,3 +137,26 @@ fn workspace_cannot_be_combined_with_p_or_bin() {
             .success()
     );
 }
+
+#[test]
+fn an_unusable_profile_fails_even_when_every_member_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    workspace(dir.path());
+    std::fs::remove_dir_all(dir.path().join("app")).unwrap();
+    write(
+        &dir.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"lib\"]\n",
+    );
+
+    let out = tune(
+        dir.path(),
+        &["--workspace", "--plan", "--profile", "bad name"],
+    );
+
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not a usable profile name"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

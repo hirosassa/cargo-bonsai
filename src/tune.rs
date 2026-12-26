@@ -369,6 +369,8 @@ fn per_member<T>(
     options: &TuneOptions,
     mut f: impl FnMut(&TuneOptions) -> Result<T, Error>,
 ) -> Result<Workspace<T>, Error> {
+    // Up front, so a bad profile fails even when every member is left out.
+    check_profile(&options.profile)?;
     let mut members = Vec::new();
     for (package, bins) in cargo_metadata::member_bins(&options.build)? {
         let status = if let Some(reason) = skip_reason(&bins) {
