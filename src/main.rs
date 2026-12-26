@@ -140,6 +140,10 @@ enum Command {
         /// time is noisy, so 0 fails on jitter
         #[arg(long, value_name = "SECONDS", default_value_t = 0.0, requires = "fail_on_increase", value_parser = non_negative_seconds)]
         max_increase_seconds: f64,
+        /// Print a Markdown summary for a pull request comment instead of text; not with
+        /// `--json`
+        #[arg(long)]
+        markdown: bool,
     },
     /// List crates built in several versions and who pulls each in (a build only with --time)
     Versions(VersionsArgs),
@@ -252,14 +256,14 @@ enum Outcome {
     SuggestWorkspace(Workspace<suggest::Suggestions>),
     Tune(tune::Tuning),
     TunePlan(tune::Plan),
-    Diff(diff::Diff, Option<diff::Verdict>, usize),
+    Diff(diff::Diff, Option<diff::Verdict>, usize, bool),
     Versions(duplicates::Duplicates, usize),
 }
 
 impl Outcome {
     /// True when a gate was asked for and the result broke it.
     fn gate_failed(&self) -> bool {
-        matches!(self, Self::Diff(_, Some(verdict), _) if !verdict.passed())
+        matches!(self, Self::Diff(_, Some(verdict), _, _) if !verdict.passed())
     }
 }
 
@@ -402,12 +406,13 @@ fn run(cmd: Command) -> Result<Outcome, Box<dyn Error>> {
             fail_on_increase,
             max_increase_bytes,
             max_increase_seconds,
+            markdown,
         } => {
             let gate = fail_on_increase.then_some(Gate {
                 max_bytes: max_increase_bytes,
                 max_seconds: max_increase_seconds,
             });
-            run_diff(&base, &head, top, gate)
+            run_diff(&base, &head, top, gate, markdown)
         }
         Command::Versions(args) => run_versions(args),
         Command::Why { symbol, options } => {
@@ -659,10 +664,11 @@ fn run_diff(
     head: &Path,
     top: usize,
     gate: Option<Gate>,
+    markdown: bool,
 ) -> Result<Outcome, Box<dyn Error>> {
     let result = diff::compare(&diff::load(base)?, &diff::load(head)?)?;
     let verdict = gate.map(|gate| diff::check(&result, gate));
-    Ok(Outcome::Diff(result, verdict, top))
+    Ok(Outcome::Diff(result, verdict, top, markdown))
 }
 
 /// Directories that source paths are shown relative to: the workspace root, both as cargo
@@ -729,10 +735,15 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
         (Outcome::Tune(result), true) => json::tune(result),
         (Outcome::TunePlan(plan), false) => Ok(text::tune_plan(plan)),
         (Outcome::TunePlan(plan), true) => json::tune_plan(plan),
-        (Outcome::Diff(result, verdict, top), false) => {
+        (Outcome::Diff(result, verdict, top, false), false) => {
             Ok(text::diff(result, verdict.as_ref(), *top))
         }
-        (Outcome::Diff(result, verdict, top), true) => json::diff(result, verdict.as_ref(), *top),
+        (Outcome::Diff(result, verdict, top, true), false) => {
+            Ok(text::diff_markdown(result, verdict.as_ref(), *top))
+        }
+        (Outcome::Diff(result, verdict, top, _), true) => {
+            json::diff(result, verdict.as_ref(), *top)
+        }
         (Outcome::Versions(result, top), false) => Ok(text::duplicate_versions(result, *top)),
         (Outcome::Versions(result, top), true) => json::duplicate_versions(result, *top),
     }
@@ -740,8 +751,13 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
 
 fn main() -> ExitCode {
     let Cargo::Bonsai(args) = Cargo::parse();
-    let result = run(args.command)
-        .map_err(|e| e.to_string())
+    // clap cannot declare this conflict: `--json` is a global flag set before the subcommand.
+    let outcome = if args.json && matches!(args.command, Command::Diff { markdown: true, .. }) {
+        Err("`--markdown` cannot be combined with `--json`".to_owned())
+    } else {
+        run(args.command).map_err(|e| e.to_string())
+    };
+    let result = outcome
         .and_then(|outcome| {
             let output =
                 render(&outcome, args.json).map_err(|e| format!("failed to render JSON: {e}"))?;

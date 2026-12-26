@@ -530,6 +530,61 @@ wall-clock sums that overlap in parallel builds, so they are a rough guide rathe
 benchmark. Give `--max-increase-seconds` some headroom, or gate on size only with a large
 seconds value. Sizes are exact for the same toolchain and profile.
 
+### A pull request comment
+
+`--markdown` prints the same comparison as Markdown tables (the total and package, then each
+changed dependency) plus the `--fail-on-increase` verdict, ready to post as a pull request
+comment. It cannot be combined with `--json`, and the exit status is unchanged: with
+`--fail-on-increase` the comment is still printed before the step fails.
+
+A GitHub Actions workflow that builds the report on both sides and comments the result
+(copy it into your own repository; adjust the profile and `--top`):
+
+```yaml
+name: bonsai
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  diff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-bonsai --locked
+      - name: Report on the base and on the branch
+        run: |
+          cargo bonsai --json report --release --top 1000 > head.json
+          git checkout --detach "origin/${{ github.base_ref }}"
+          cargo bonsai --json report --release --top 1000 > base.json
+          git checkout --detach "${{ github.sha }}"
+      - name: Compare
+        run: |
+          status=0
+          cargo bonsai diff base.json head.json --markdown --fail-on-increase \
+            --max-increase-bytes 4096 --max-increase-seconds 5 > comment.md || status=$?
+          echo "status=$status" >> "$GITHUB_ENV"
+          # Exit status 1 is both a failed gate and an error (stderr, empty output): do not
+          # post an empty comment for the error.
+          [ -s comment.md ] || exit 1
+      - name: Comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md --edit-last --create-if-none
+      - name: Fail when the build grew
+        if: env.status != '0'
+        run: exit 1
+```
+
+`--edit-last --create-if-none` keeps one comment up to date instead of adding one per push.
+It edits the last comment of the token's user, so leave it out if another workflow also
+comments on pull requests as `github-actions[bot]`.
+Drop `--fail-on-increase` to only comment. Pull requests from forks get a read-only token
+and cannot comment; use the job summary there (`cat comment.md >> "$GITHUB_STEP_SUMMARY"`).
+
 ## `versions`: which crates are built in several versions?
 
 `cargo tree -d` shows the duplicates; `versions` also says how far each could be unified.

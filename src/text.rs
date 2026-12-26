@@ -4,7 +4,7 @@ use crate::ablate::{Ablation, Outcome, Plan};
 use crate::breakdown::{Breakdown, Row};
 use crate::cost::Cost;
 use crate::detail::Detail;
-use crate::diff::{DependencyChange, Diff, Kind, Verdict, Violation};
+use crate::diff::{Compared, DependencyChange, Diff, Kind, Verdict, Violation};
 use crate::duplicates::{self, DuplicateCrate, Duplicates, Saving, Unify, VersionUse};
 use crate::kinds::{self, ByKind, KindTotal, Rebuilt, SharedWithHost, UnitKind};
 use crate::lines::FileSizes;
@@ -1145,27 +1145,49 @@ fn violation_text(violation: &Violation) -> String {
     }
 }
 
+fn kind_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Added => "added",
+        Kind::Removed => "removed",
+        Kind::Changed => "changed",
+    }
+}
+
+/// `base -> head (delta)` for the time of a compared total.
+fn compared_time(compared: &Compared) -> String {
+    format!(
+        "{:.2}s -> {:.2}s ({})",
+        compared.base.seconds,
+        compared.head.seconds,
+        plus_seconds(compared.delta.seconds)
+    )
+}
+
+/// `base -> head (delta)` for the size of a compared total, `-` where a side has no size.
+fn compared_size(compared: &Compared) -> String {
+    let size = |bytes: Option<u64>| bytes.map_or_else(|| "-".to_owned(), format_bytes);
+    format!(
+        "{} -> {} ({})",
+        size(compared.base.bytes),
+        size(compared.head.bytes),
+        compared
+            .delta
+            .bytes
+            .map_or_else(|| "-".to_owned(), plus_bytes)
+    )
+}
+
 /// Renders the `diff` of two reports; `verdict` is present with `--fail-on-increase`.
 #[must_use]
 pub fn diff(diff: &Diff, verdict: Option<&Verdict>, top: usize) -> String {
     let sized = diff.sizes_comparable;
-    let summary = |label: &str, c: &crate::diff::Compared| {
+    let summary = |label: &str, compared: &Compared| {
         let size = if sized {
-            format!(
-                "  size {} -> {} ({})",
-                c.base.bytes.map_or_else(|| "-".to_owned(), format_bytes),
-                c.head.bytes.map_or_else(|| "-".to_owned(), format_bytes),
-                c.delta.bytes.map_or_else(|| "-".to_owned(), plus_bytes)
-            )
+            format!("  size {}", compared_size(compared))
         } else {
             String::new()
         };
-        format!(
-            "{label:<8} time {:.2}s -> {:.2}s ({}){size}",
-            c.base.seconds,
-            c.head.seconds,
-            plus_seconds(c.delta.seconds)
-        )
+        format!("{label:<8} time {}{size}", compared_time(compared))
     };
     let mut lines = vec![
         format!("{} -> {}", diff.base_package, diff.head_package),
@@ -1187,11 +1209,7 @@ pub fn diff(diff: &Diff, verdict: Option<&Verdict>, top: usize) -> String {
     } else {
         lines.push("dependencies (exclusive cost, largest time change first)".to_owned());
         for change in diff.changes.iter().take(top) {
-            let kind = match change.kind {
-                Kind::Added => "added",
-                Kind::Removed => "removed",
-                Kind::Changed => "changed",
-            };
+            let kind = kind_label(change.kind);
             let size = if sized {
                 change.exclusive.bytes.map_or_else(String::new, plus_bytes)
             } else {
@@ -1337,6 +1355,113 @@ pub fn tune(result: &crate::tune::Tuning) -> String {
     out.push_str("A row that sets what your profile already has changes nothing: the effective value is not known, so such rows read as noise.\n");
     out.push_str("Sizes are the executable's bytes; times are wall-clock from a single measurement: treat them as a rough guide.\n");
     out
+}
+
+fn markdown_dependencies(lines: &mut Vec<String>, diff: &Diff, top: usize) {
+    let sized = diff.sizes_comparable;
+    if diff.changes.is_empty() {
+        lines.push("No dependency changed.".to_owned());
+    } else {
+        lines.push(
+            if sized {
+                "| change | dependency | time | size | crates |\n|---|---|---:|---:|---:|"
+            } else {
+                "| change | dependency | time | crates |\n|---|---|---:|---:|"
+            }
+            .to_owned(),
+        );
+        for change in diff.changes.iter().take(top) {
+            let kind = kind_label(change.kind);
+            let time = plus_seconds(change.exclusive.seconds);
+            let crates = plus_count(change.crates);
+            let label = change_label(change);
+            lines.push(if sized {
+                let bytes = change
+                    .exclusive
+                    .bytes
+                    .map_or_else(|| "-".to_owned(), plus_bytes);
+                format!("| {kind} | {label} | {time} | {bytes} | {crates} |")
+            } else {
+                format!("| {kind} | {label} | {time} | {crates} |")
+            });
+        }
+        let hidden = diff.changes.len().saturating_sub(top);
+        if hidden > 0 {
+            lines.push(String::new());
+            lines.push(format!("({hidden} more changed dependencies)"));
+        }
+    }
+    if diff.unchanged > 0 {
+        lines.push(String::new());
+        lines.push(format!("{} dependencies unchanged.", diff.unchanged));
+    }
+}
+
+fn markdown_gate(lines: &mut Vec<String>, verdict: &Verdict) {
+    lines.push(String::new());
+    if verdict.passed() {
+        lines.push(
+            ":white_check_mark: **gate passed**: the total did not grow beyond the allowed increase"
+                .to_owned(),
+        );
+    } else {
+        lines.push(":x: **gate failed**".to_owned());
+        lines.extend(
+            verdict
+                .violations
+                .iter()
+                .map(|v| format!("- {}", violation_text(v))),
+        );
+    }
+}
+
+/// Renders the `diff` as GitHub-flavoured Markdown for a pull request comment.
+#[must_use]
+pub fn diff_markdown(diff: &Diff, verdict: Option<&Verdict>, top: usize) -> String {
+    let sized = diff.sizes_comparable;
+    let mut lines = vec![
+        format!(
+            "### cargo-bonsai diff: {} -> {}",
+            diff.base_package, diff.head_package
+        ),
+        String::new(),
+        if sized {
+            "| | time | size |\n|---|---:|---:|"
+        } else {
+            "| | time |\n|---|---:|"
+        }
+        .to_owned(),
+    ];
+    for (label, compared) in [("total", &diff.total), ("package", &diff.own)] {
+        let time = compared_time(compared);
+        lines.push(if sized {
+            format!("| {label} | {time} | {} |", compared_size(compared))
+        } else {
+            format!("| {label} | {time} |")
+        });
+    }
+    if let Some(bytes) = diff.unattributed_bytes {
+        lines.push(String::new());
+        lines.push(format!(
+            "Not attributed to a package: {}",
+            plus_bytes(bytes)
+        ));
+    }
+    if !sized {
+        lines.push(String::new());
+        lines.push("Sizes are not compared: one of the reports has no binary to size.".to_owned());
+    }
+    lines.push(String::new());
+    markdown_dependencies(&mut lines, diff, top);
+    if let Some(verdict) = verdict {
+        markdown_gate(&mut lines, verdict);
+    }
+    lines.push(String::new());
+    lines.push(
+        "_Times are wall-clock sums that overlap in parallel builds: a rough guide, not a benchmark._"
+            .to_owned(),
+    );
+    format!("{}\n", lines.join("\n"))
 }
 
 #[cfg(test)]
@@ -2146,6 +2271,73 @@ Times are wall-clock sums that overlap in parallel builds: a rough guide, not a 
 
         assert!(text.contains("(1 more changed dependencies)"), "{text}");
         assert!(!text.contains("gate"), "{text}");
+    }
+
+    #[test]
+    fn diff_markdown_tabulates_the_totals_dependencies_and_the_gate() {
+        let diff = crate::test_support::sample_diff();
+        let verdict = crate::diff::check(&diff, crate::diff::Gate::default());
+
+        let text = super::diff_markdown(&diff, Some(&verdict), 10);
+
+        let expected = "### cargo-bonsai diff: app v1.0.0 -> app v1.0.0
+
+| | time | size |
+|---|---:|---:|
+| total | 2.00s -> 2.75s (+0.75s) | 1.9 KiB -> 4.9 KiB (+3.0 KiB) |
+| package | 1.00s -> 1.00s (0.00s) | 1000 B -> 1000 B (0 B) |
+
+Not attributed to a package: 0 B
+
+| change | dependency | time | size | crates |
+|---|---|---:|---:|---:|
+| changed | a v1.0.0 | +0.50s | +1.0 KiB | 0 |
+| added | new v0.1.0 | +0.25s | +2.0 KiB | +2 |
+
+:x: **gate failed**
+- total size grew by +3.0 KiB, more than the allowed 0 B
+- total time grew by +0.75s, more than the allowed 0.00s
+
+_Times are wall-clock sums that overlap in parallel builds: a rough guide, not a benchmark._
+";
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn diff_markdown_reports_a_passed_gate_truncation_and_omits_sizes_when_not_compared() {
+        let mut diff = crate::test_support::sample_diff();
+        diff.sizes_comparable = false;
+        for change in &mut diff.changes {
+            change.exclusive.bytes = None;
+        }
+        let verdict = crate::diff::check(&diff, crate::diff::Gate::default());
+        let passed = crate::diff::Verdict {
+            gate: verdict.gate,
+            violations: Vec::new(),
+        };
+
+        let text = super::diff_markdown(&diff, Some(&passed), 1);
+
+        assert!(
+            text.contains(":white_check_mark: **gate passed**"),
+            "{text}"
+        );
+        assert!(text.contains("1 more changed dependencies"), "{text}");
+        assert!(!text.contains("| size |"), "{text}");
+        assert!(text.contains("Sizes are not compared"), "{text}");
+    }
+
+    #[test]
+    fn diff_markdown_without_the_flag_has_no_gate_and_says_when_nothing_changed() {
+        let mut diff = crate::test_support::sample_diff();
+        diff.changes.clear();
+        diff.unchanged = 2;
+
+        let text = super::diff_markdown(&diff, None, 10);
+
+        assert!(!text.contains("gate"), "{text}");
+        assert!(text.contains("No dependency changed"), "{text}");
+        assert!(text.contains("2 dependencies unchanged"), "{text}");
     }
 
     fn duplicates_of(tree: &str) -> crate::duplicates::Duplicates {
