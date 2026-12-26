@@ -35,6 +35,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   verdict, for a pull request comment; the README has a GitHub Actions example. Opt-in; not
   with `--json`, and the default text and JSON are unchanged.
 
+### Changed
+
+- Exit status: every command now exits with 2 when it fails (unreadable or malformed input,
+  a failed build, a command that cannot run). A failed `diff --fail-on-increase` gate still
+  exits with 1, and success with 0, so CI can tell "the build grew" from "the tool broke".
+  Scripts that treat any non-zero status as failure, or check `== 1` for the gate, are
+  unaffected; scripts that checked `== 1` to catch errors must now check for 2. Usage
+  errors from the argument parser already exited with 2.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

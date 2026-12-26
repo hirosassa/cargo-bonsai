@@ -792,6 +792,11 @@ fn render(outcome: &Outcome, as_json: bool) -> Result<String, serde_json::Error>
     }
 }
 
+/// `--fail-on-increase` found the build grew. Errors use 2 (as clap's usage errors already do),
+/// so CI can tell "the build grew" from "the tool broke".
+const EXIT_GATE_FAILED: u8 = 1;
+const EXIT_ERROR: u8 = 2;
+
 fn main() -> ExitCode {
     let Cargo::Bonsai(args) = Cargo::parse();
     // clap cannot declare this conflict: `--json` is a global flag set before the subcommand.
@@ -816,7 +821,7 @@ fn main() -> ExitCode {
     match result {
         Ok(false) => ExitCode::SUCCESS,
         // The verdict is already in the output; a failing status is what CI acts on.
-        Ok(true) => ExitCode::FAILURE,
+        Ok(true) => ExitCode::from(EXIT_GATE_FAILED),
         Err(message) => {
             // stderr is the last-resort channel: if even that fails there is nothing left to do.
             #[expect(
@@ -824,7 +829,7 @@ fn main() -> ExitCode {
                 reason = "no channel remains to report a stderr write failure"
             )]
             let _ = writeln!(io::stderr(), "error: {message}");
-            ExitCode::FAILURE
+            ExitCode::from(EXIT_ERROR)
         }
     }
 }

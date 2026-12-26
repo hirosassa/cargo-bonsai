@@ -568,7 +568,7 @@ cargo bonsai diff base.json head.json --fail-on-increase \
 ```
 
 The exit status is 1 when the total grew by more than the allowed increase (the verdict is
-printed first). The default allowance is 0, which also fails on jitter: build times are
+printed first); see [Exit status](#exit-status). The default allowance is 0, which also fails on jitter: build times are
 wall-clock sums that overlap in parallel builds, so they are a rough guide rather than a
 benchmark. Give `--max-increase-seconds` some headroom, or gate on size only with a large
 seconds value. Sizes are exact for the same toolchain and profile.
@@ -578,7 +578,8 @@ seconds value. Sizes are exact for the same toolchain and profile.
 `--markdown` prints the same comparison as Markdown tables (the total and package, then each
 changed dependency) plus the `--fail-on-increase` verdict, ready to post as a pull request
 comment. It cannot be combined with `--json`, and the exit status is unchanged: with
-`--fail-on-increase` the comment is still printed before the step fails.
+`--fail-on-increase` the comment is still printed before the step fails, and an error
+prints nothing to stdout.
 
 A GitHub Actions workflow that builds the report on both sides and comments the result
 (copy it into your own repository; adjust the profile and `--top`):
@@ -610,9 +611,8 @@ jobs:
           cargo bonsai diff base.json head.json --markdown --fail-on-increase \
             --max-increase-bytes 4096 --max-increase-seconds 5 > comment.md || status=$?
           echo "status=$status" >> "$GITHUB_ENV"
-          # Exit status 1 is both a failed gate and an error (stderr, empty output): do not
-          # post an empty comment for the error.
-          [ -s comment.md ] || exit 1
+          # 1 is a failed gate (the comment is still posted); anything else is an error.
+          [ "$status" -le 1 ] || exit "$status"
       - name: Comment
         env:
           GH_TOKEN: ${{ github.token }}
@@ -627,6 +627,19 @@ It edits the last comment of the token's user, so leave it out if another workfl
 comments on pull requests as `github-actions[bot]`.
 Drop `--fail-on-increase` to only comment. Pull requests from forks get a read-only token
 and cannot comment; use the job summary there (`cat comment.md >> "$GITHUB_STEP_SUMMARY"`).
+
+### Exit status
+
+Every command uses the same statuses:
+
+| Status | Meaning |
+|---|---|
+| 0 | Success (for `diff --fail-on-increase`: the build did not grow beyond the allowance) |
+| 1 | `diff --fail-on-increase` only: the total grew by more than the allowance; the verdict is in the output |
+| 2 | Error: invalid arguments, unreadable or malformed input, a failed build or cargo command, or a write failure. The message is on stderr and stdout is empty |
+
+Before this was split, errors also exited with 1. A script that treats any non-zero status
+as failure is unaffected; one that checked `== 1` to detect an error must check for 2.
 
 ## `versions`: which crates are built in several versions?
 

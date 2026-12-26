@@ -122,7 +122,7 @@ fn the_allowance_flags_need_the_gate() {
         &report(1.0, 1000),
     );
 
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--fail-on-increase"));
 }
 
@@ -132,7 +132,7 @@ fn a_file_that_is_not_a_report_is_an_error_naming_it() {
 
     let out = diff(dir.path(), &[], r#"{"units":[]}"#, &report(1.0, 1000));
 
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("base.json"), "{stderr}");
 }
@@ -167,5 +167,21 @@ fn markdown_and_json_cannot_be_combined() {
         .output()
         .unwrap();
 
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.stdout, b"");
+}
+
+#[test]
+fn exit_status_tells_success_gate_failure_and_error_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = ["--fail-on-increase"];
+
+    let passed = diff(dir.path(), &gate, &report(1.0, 1000), &report(1.0, 1000));
+    let failed_gate = diff(dir.path(), &gate, &report(1.0, 1000), &report(2.0, 5000));
+    let error = diff(dir.path(), &gate, "not json", &report(1.0, 1000));
+
+    assert_eq!(passed.status.code(), Some(0));
+    assert_eq!(failed_gate.status.code(), Some(1));
+    assert_eq!(error.status.code(), Some(2));
+    assert_eq!(error.stdout, b"");
 }
